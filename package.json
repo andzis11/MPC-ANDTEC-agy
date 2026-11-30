@@ -1,0 +1,22 @@
+{
+  "name": "andtec-flow",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "ANDTEC Swarm — Lightweight bug-bounty control plane & hybrid multi-agent workbench",
+  "scripts": {
+    "start": "node --no-warnings=ExperimentalWarning server/index.mjs",
+    "mcp:stdio": "node --no-warnings=ExperimentalWarning server/mcp.mjs --stdio",
+    "build:web": "node web/node_modules/vite/bin/vite.js build web",
+    "dev:web": "node web/node_modules/vite/bin/vite.js web",
+    "test:smoke": "node --no-warnings=ExperimentalWarning server/smoke-test.mjs",
+    "bg:start": "systemctl --user start andtec-flow.service",
+    "bg:stop": "systemctl --user stop andtec-flow.service",
+    "bg:restart": "systemctl --user restart andtec-flow.service",
+    "bg:status": "systemctl --user status andtec-flow.service --no-pager",
+    "bg:logs": "tail -n 60 -f logs/andtec.out.log logs/andtec.err.log"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

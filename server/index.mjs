@@ -1,0 +1,1068 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { runAgentTurn } from './agent-loop.mjs';
+import { importAssets, importFromHuntRegistry } from './assets.mjs';
+import {
+  getAutopilotStatus,
+  pauseAutopilot,
+  startAutopilot,
+  stopAutopilot,
+} from './autopilot.mjs';
+import {
+  AUTH_TOKEN,
+  HOST,
+  OOB_PORT,
+  PORT,
+  PROXY_PORT,
+  VERSION,
+  WEB_DIST_DIR,
+  WEB_PUBLIC_DIR,
+} from './config.mjs';
+import { closeDb, dbAll, dbGet, dbRun, getJournalMode, initDb } from './db.mjs';
+import { addSseClient, broadcast, getClientCount } from './events.mjs';
+import {
+  addFindingEvidence,
+  calculateCvss,
+  createFinding,
+  deleteFindingEvidence,
+  exportFindingToMarkdown,
+  getConfirmedFindingsStats,
+  listFindings,
+  runReportGate,
+  updateFinding,
+} from './findings.mjs';
+import {
+  createProvider,
+  deleteProvider,
+  fetchProviderModels,
+  getLlmUsageSummary,
+  listProviders,
+  testProviderConnection,
+  updateProvider,
+} from './llm.mjs';
+import { getMcpServerInfo, handleMcpJsonRpc } from './mcp.mjs';
+import { collectMetrics, getMetrics, startMetricsSampler, stopMetricsSampler } from './metrics.mjs';
+import {
+  createOobToken,
+  getOobStatus,
+  listOobHits,
+  listOobTokens,
+  startInteractsh,
+  startOobServer,
+  stopInteractsh,
+  stopOobServer,
+} from './oob.mjs';
+import {
+  extractAssetsFromTraffic,
+  getProxyStatus,
+  replayTraffic,
+  resumeProxy,
+  setOnWafBurst,
+  setProxyStrictScope,
+  setProxyWorkspace,
+  startProxyServer,
+  stopProxyServer,
+} from './proxy.mjs';
+import { getToolCatalog, getToolRun, killToolRun, listToolRuns, runTool } from './runner.mjs';
+import {
+  createWorkspace,
+  getWorkspace,
+  listSkills,
+  listWorkspaces,
+  readHuntRegistry,
+  readMcpConfigMasked,
+  syncAllWorkspaces,
+  validateWorkspace,
+} from './workspace.mjs';
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+};
+
+let mainServer = null;
+
+function sendJson(res, statusCode, data) {
+  const payload = JSON.stringify(data);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  });
+  res.end(payload);
+}
+
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(Object.assign(new Error('Request body too large'), { statusCode: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (chunks.length === 0) return resolve({});
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON payload'), { statusCode: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function listAgentsFormatted() {
+  return dbAll('SELECT * FROM agents ORDER BY is_builtin DESC, name ASC').map((a) => ({
+    ...a,
+    tools: JSON.parse(a.tools_json || '[]'),
+    skills: JSON.parse(a.skills_json || '[]'),
+  }));
+}
+
+function getOverviewPayload() {
+  const agents = listAgentsFormatted();
+  const traffic = dbAll(
+    `SELECT id, workspace_slug, method, scheme, host, path, url, status_code, res_bytes,
+            duration_ms, paused_flag, in_scope_flag, replayed_from, created_at
+     FROM traffic_logs
+     ORDER BY created_at DESC
+     LIMIT 25`,
+  );
+  const findingsStats = getConfirmedFindingsStats();
+  const chatCount = Number(dbGet('SELECT COUNT(*) AS count FROM chat_messages')?.count || 0);
+  const activeTaskCount = Number(
+    dbGet("SELECT COUNT(*) AS count FROM tasks WHERE status IN ('queued','running','paused')")?.count || 0,
+  );
+  const workspacesCount = Number(dbGet('SELECT COUNT(*) AS count FROM workspaces')?.count || 0);
+  const assetsCount = Number(dbGet('SELECT COUNT(*) AS count FROM assets')?.count || 0);
+
+  return {
+    version: VERSION,
+    ports: { ui: PORT, proxy: PROXY_PORT, oob: OOB_PORT },
+    proxy: getProxyStatus(),
+    oob: getOobStatus(),
+    autopilot: getAutopilotStatus(),
+    llmUsage: getLlmUsageSummary('30d'),
+    findingsStats,
+    traffic,
+    agents,
+    metrics: getMetrics(),
+    counts: {
+      workspacesCount,
+      assetsCount,
+      chatCount,
+      activeTaskCount,
+      confirmedFindings: findingsStats.total,
+      skillsCount: listSkills().length,
+    },
+  };
+}
+
+function serveStaticFile(res, filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  res.writeHead(200, { 'Content-Type': contentType });
+  fs.createReadStream(filePath).pipe(res);
+}
+
+function handleStaticRequest(req, res, pathname) {
+  const safePath = path.posix.normalize(pathname).replace(/^(\.\.(\/|\\|$))+/, '');
+  const rel = safePath === '/' ? 'index.html' : safePath.replace(/^\/+/, '');
+
+  const distCandidate = path.join(WEB_DIST_DIR, rel);
+  if (distCandidate.startsWith(WEB_DIST_DIR) && fs.existsSync(distCandidate) && fs.statSync(distCandidate).isFile()) {
+    serveStaticFile(res, distCandidate);
+    return true;
+  }
+
+  const publicCandidate = path.join(WEB_PUBLIC_DIR, rel);
+  if (publicCandidate.startsWith(WEB_PUBLIC_DIR) && fs.existsSync(publicCandidate) && fs.statSync(publicCandidate).isFile()) {
+    serveStaticFile(res, publicCandidate);
+    return true;
+  }
+
+  const distIndex = path.join(WEB_DIST_DIR, 'index.html');
+  if (!rel.startsWith('api/') && fs.existsSync(distIndex)) {
+    serveStaticFile(res, distIndex);
+    return true;
+  }
+
+  return false;
+}
+
+async function handleApi(req, res, urlObj) {
+  if (AUTH_TOKEN) {
+    const authHeader = req.headers.authorization || '';
+    if (authHeader !== `Bearer ${AUTH_TOKEN}`) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+  }
+
+  const method = req.method || 'GET';
+  const pathname = urlObj.pathname;
+
+  if (method === 'GET' && pathname === '/api/health') {
+    const metrics = collectMetrics();
+    sendJson(res, 200, {
+      status: 'ok',
+      version: VERSION,
+      journalMode: getJournalMode(),
+      host: HOST,
+      ports: { ui: PORT, proxy: PROXY_PORT, oob: OOB_PORT },
+      sseClients: getClientCount(),
+      metrics,
+    });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/events') {
+    addSseClient(req, res);
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/overview') {
+    sendJson(res, 200, getOverviewPayload());
+    return;
+  }
+
+  // Workspaces & Registry
+  if (method === 'GET' && pathname === '/api/workspaces') {
+    sendJson(res, 200, { workspaces: listWorkspaces(), active: getProxyStatus().activeWorkspaceSlug });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/workspaces') {
+    const body = await readJsonBody(req);
+    const result = await createWorkspace(body);
+    sendJson(res, 201, result);
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/workspaces/sync') {
+    const synced = syncAllWorkspaces();
+    sendJson(res, 200, { count: synced.length, workspaces: listWorkspaces() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/workspaces/active') {
+    const body = await readJsonBody(req);
+    setProxyWorkspace(body.slug || null);
+    if (body.strictScope !== undefined) {
+      setProxyStrictScope(Boolean(body.strictScope));
+    }
+    sendJson(res, 200, { proxy: getProxyStatus() });
+    return;
+  }
+
+  const wsValidateMatch = pathname.match(/^\/api\/workspaces\/([A-Za-z0-9._-]+)\/validate$/);
+  if (method === 'POST' && wsValidateMatch) {
+    const result = await validateWorkspace(wsValidateMatch[1]);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const wsDetailMatch = pathname.match(/^\/api\/workspaces\/([A-Za-z0-9._-]+)$/);
+  if (method === 'GET' && wsDetailMatch) {
+    const ws = getWorkspace(wsDetailMatch[1]);
+    if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
+    sendJson(res, 200, { workspace: ws });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/registry') {
+    sendJson(res, 200, { entries: readHuntRegistry() });
+    return;
+  }
+
+  // Traffic & Proxy
+  if (method === 'GET' && pathname === '/api/traffic') {
+    const limit = Math.min(Number(urlObj.searchParams.get('limit') || 100), 500);
+    const search = (urlObj.searchParams.get('q') || '').trim().toLowerCase();
+    const ws = urlObj.searchParams.get('workspace') || '';
+    const httpMethod = (urlObj.searchParams.get('method') || '').toUpperCase();
+    const statusClass = urlObj.searchParams.get('statusClass') || '';
+
+    const clauses = [];
+    const params = [];
+    if (ws) {
+      clauses.push('workspace_slug = ?');
+      params.push(ws);
+    }
+    if (httpMethod) {
+      clauses.push('method = ?');
+      params.push(httpMethod);
+    }
+    if (statusClass === '2xx') clauses.push('status_code BETWEEN 200 AND 299');
+    else if (statusClass === '3xx') clauses.push('status_code BETWEEN 300 AND 399');
+    else if (statusClass === '4xx') clauses.push('status_code BETWEEN 400 AND 499');
+    else if (statusClass === '5xx') clauses.push('status_code >= 500');
+    if (search) {
+      clauses.push('(LOWER(host) LIKE ? OR LOWER(path) LIKE ? OR LOWER(id) LIKE ? OR LOWER(url) LIKE ?)');
+      const pat = `%${search}%`;
+      params.push(pat, pat, pat, pat);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = dbAll(
+      `SELECT id, workspace_slug, method, scheme, host, path, url, status_code, res_bytes,
+              duration_ms, paused_flag, in_scope_flag, replayed_from, created_at
+       FROM traffic_logs ${where}
+       ORDER BY created_at DESC
+       LIMIT ?`,
+      ...params,
+      limit,
+    );
+    sendJson(res, 200, { traffic: rows, proxy: getProxyStatus() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/traffic/extract') {
+    const body = await readJsonBody(req);
+    const result = extractAssetsFromTraffic(body.workspaceSlug || null);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'DELETE' && pathname === '/api/traffic') {
+    dbRun('DELETE FROM traffic_logs');
+    broadcast('traffic_cleared', {});
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/proxy/resume') {
+    const body = await readJsonBody(req);
+    resumeProxy(body.host || null);
+    sendJson(res, 200, { proxy: getProxyStatus() });
+    return;
+  }
+
+  const trafficReplayMatch = pathname.match(/^\/api\/traffic\/([^/]+)\/replay$/);
+  if (method === 'POST' && trafficReplayMatch) {
+    const body = await readJsonBody(req);
+    const replayed = await replayTraffic(decodeURIComponent(trafficReplayMatch[1]), body);
+    sendJson(res, 201, { traffic: replayed });
+    return;
+  }
+
+  const trafficDetailMatch = pathname.match(/^\/api\/traffic\/([^/]+)$/);
+  if (method === 'GET' && trafficDetailMatch) {
+    const row = dbGet('SELECT * FROM traffic_logs WHERE id = ?', decodeURIComponent(trafficDetailMatch[1]));
+    if (!row) return sendJson(res, 404, { error: 'Traffic entry not found' });
+    sendJson(res, 200, { traffic: row });
+    return;
+  }
+
+  // OOB Collector
+  if (method === 'GET' && pathname === '/api/oob/status') {
+    sendJson(res, 200, getOobStatus());
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/oob/tokens') {
+    sendJson(res, 200, { tokens: listOobTokens(), status: getOobStatus() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/oob/tokens') {
+    const body = await readJsonBody(req);
+    const token = createOobToken(body);
+    sendJson(res, 201, { token, status: getOobStatus() });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/oob/hits') {
+    const token = urlObj.searchParams.get('token') || null;
+    sendJson(res, 200, { hits: listOobHits(token), status: getOobStatus() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/oob/interactsh/start') {
+    const body = await readJsonBody(req);
+    const status = startInteractsh({ workspaceSlug: body.workspaceSlug || getProxyStatus().activeWorkspaceSlug });
+    sendJson(res, 200, { status });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/oob/interactsh/stop') {
+    sendJson(res, 200, { status: stopInteractsh() });
+    return;
+  }
+
+  // Tools Runner
+  if (method === 'GET' && pathname === '/api/tools/catalog') {
+    sendJson(res, 200, { tools: getToolCatalog() });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/tools/runs') {
+    sendJson(res, 200, { runs: listToolRuns() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/tools/run') {
+    const body = await readJsonBody(req);
+    const run = runTool(body);
+    sendJson(res, 201, { run });
+    return;
+  }
+
+  const runKillMatch = pathname.match(/^\/api\/tools\/runs\/([^/]+)\/kill$/);
+  if (method === 'POST' && runKillMatch) {
+    const killed = killToolRun(runKillMatch[1]);
+    sendJson(res, 200, { killed });
+    return;
+  }
+
+  const runDetailMatch = pathname.match(/^\/api\/tools\/runs\/([^/]+)$/);
+  if (method === 'GET' && runDetailMatch) {
+    const run = getToolRun(runDetailMatch[1]);
+    if (!run) return sendJson(res, 404, { error: 'Tool run not found' });
+    sendJson(res, 200, { run });
+    return;
+  }
+
+  // Findings & Gates
+  if (method === 'GET' && pathname === '/api/findings') {
+    const findings = listFindings({
+      workspaceSlug: urlObj.searchParams.get('workspace') || null,
+      severity: urlObj.searchParams.get('severity') || null,
+      state: urlObj.searchParams.get('state') || null,
+    });
+    sendJson(res, 200, { findings, stats: getConfirmedFindingsStats() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/findings') {
+    const body = await readJsonBody(req);
+    const finding = createFinding(body);
+    sendJson(res, 201, { finding, stats: getConfirmedFindingsStats() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/findings/cvss') {
+    const body = await readJsonBody(req);
+    const result = await calculateCvss(body.vector);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/findings/report-gate') {
+    const body = await readJsonBody(req);
+    const result = await runReportGate(body.workspaceSlug);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const findingEvDeleteMatch = pathname.match(/^\/api\/findings\/([^/]+)\/evidence\/(\d+)$/);
+  if (method === 'DELETE' && findingEvDeleteMatch) {
+    const resDel = deleteFindingEvidence(findingEvDeleteMatch[1], findingEvDeleteMatch[2]);
+    if (!resDel) return sendJson(res, 404, { error: 'Evidence receipt not found' });
+    sendJson(res, 200, resDel);
+    return;
+  }
+
+  const findingEvAddMatch = pathname.match(/^\/api\/findings\/([^/]+)\/evidence$/);
+  if (method === 'POST' && findingEvAddMatch) {
+    const body = await readJsonBody(req);
+    const resAdd = addFindingEvidence(findingEvAddMatch[1], body);
+    if (!resAdd) return sendJson(res, 404, { error: 'Finding not found' });
+    sendJson(res, 201, resAdd);
+    return;
+  }
+
+  const findingExportMatch = pathname.match(/^\/api\/findings\/([^/]+)\/export$/);
+  if (method === 'POST' && findingExportMatch) {
+    const exported = exportFindingToMarkdown(findingExportMatch[1]);
+    if (!exported) return sendJson(res, 404, { error: 'Finding not found' });
+    sendJson(res, 200, exported);
+    return;
+  }
+
+  const findingPatchMatch = pathname.match(/^\/api\/findings\/([^/]+)$/);
+  if (method === 'PATCH' && findingPatchMatch) {
+    const body = await readJsonBody(req);
+    const updated = updateFinding(findingPatchMatch[1], body);
+    if (!updated) return sendJson(res, 404, { error: 'Finding not found' });
+    sendJson(res, 200, { finding: updated, stats: getConfirmedFindingsStats() });
+    return;
+  }
+
+  // Assets & Bulk Importer
+  if (method === 'POST' && pathname === '/api/assets/import') {
+    const body = await readJsonBody(req);
+    const result = importAssets({
+      workspaceSlug: body.workspaceSlug || getProxyStatus().activeWorkspaceSlug || 'example-reference',
+      content: body.content || '',
+      format: body.format || 'auto',
+      source: body.source || 'import',
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/assets/import-registry') {
+    sendJson(res, 200, importFromHuntRegistry());
+    return;
+  }
+  if (method === 'GET' && pathname === '/api/assets') {
+    const ws = urlObj.searchParams.get('workspace') || '';
+    const type = urlObj.searchParams.get('type') || '';
+    const clauses = [];
+    const params = [];
+    if (ws) { clauses.push('workspace_slug = ?'); params.push(ws); }
+    if (type) { clauses.push('type = ?'); params.push(type); }
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const assets = dbAll(`SELECT * FROM assets ${where} ORDER BY last_seen_at DESC LIMIT 500`, ...params);
+    sendJson(res, 200, { assets });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/assets') {
+    const body = await readJsonBody(req);
+    const now = new Date().toISOString();
+    const ws = body.workspace_slug || 'example-reference';
+    const type = body.type || 'endpoint';
+    const value = String(body.value || '').trim();
+    if (!value) return sendJson(res, 400, { error: 'Asset value is required' });
+    dbRun(
+      `INSERT INTO assets (workspace_slug, type, value, source, status_code, tech_json, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, '[]', ?, ?)
+       ON CONFLICT(workspace_slug, type, value) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+      ws,
+      type,
+      value,
+      body.source || 'manual',
+      body.status_code ?? null,
+      now,
+      now,
+    );
+    sendJson(res, 201, { ok: true });
+    return;
+  }
+
+  // Agents, Skills & MCP
+  if (method === 'GET' && pathname === '/api/agents') {
+    sendJson(res, 200, { agents: listAgentsFormatted() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/agents') {
+    const body = await readJsonBody(req);
+    const id = `agt_${crypto.randomBytes(4).toString('hex')}`;
+    const now = new Date().toISOString();
+    dbRun(
+      `INSERT INTO agents (id, name, role, is_builtin, system_prompt, tools_json, skills_json, model_tier, provider_id, model_override, progress_pct, status, updated_at)
+       VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, 'idle', ?)`,
+      id,
+      body.name || 'Custom Agent',
+      body.role || 'custom',
+      body.system_prompt || '',
+      JSON.stringify(Array.isArray(body.tools) ? body.tools : []),
+      JSON.stringify(Array.isArray(body.skills) ? body.skills : []),
+      body.model_tier || 'fast',
+      body.provider_id || null,
+      body.model_override || '',
+      now,
+    );
+    const created = listAgentsFormatted().find((a) => a.id === id);
+    broadcast('agents_updated', listAgentsFormatted());
+    sendJson(res, 201, { agent: created });
+    return;
+  }
+
+  const agentPatchMatch = pathname.match(/^\/api\/agents\/([^/]+)$/);
+  if (method === 'PATCH' && agentPatchMatch) {
+    const existing = dbGet('SELECT * FROM agents WHERE id = ?', agentPatchMatch[1]);
+    if (!existing) return sendJson(res, 404, { error: 'Agent not found' });
+    const body = await readJsonBody(req);
+    const nextProviderId = body.provider_id === undefined
+      ? existing.provider_id
+      : (body.provider_id || null);
+    const nextModelOverride = body.model_override === undefined
+      ? existing.model_override
+      : String(body.model_override || '').trim();
+    dbRun(
+      `UPDATE agents
+       SET name = ?, system_prompt = ?, tools_json = ?, skills_json = ?, model_tier = ?,
+           provider_id = ?, model_override = ?, updated_at = ?
+       WHERE id = ?`,
+      body.name ?? existing.name,
+      body.system_prompt ?? existing.system_prompt,
+      body.tools ? JSON.stringify(body.tools) : existing.tools_json,
+      body.skills ? JSON.stringify(body.skills) : existing.skills_json,
+      body.model_tier ?? existing.model_tier,
+      nextProviderId,
+      nextModelOverride,
+      new Date().toISOString(),
+      existing.id,
+    );
+    const updated = listAgentsFormatted().find((a) => a.id === existing.id);
+    broadcast('agents_updated', listAgentsFormatted());
+    sendJson(res, 200, { agent: updated });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/skills') {
+    const q = (urlObj.searchParams.get('q') || '').trim().toLowerCase();
+    const all = listSkills();
+    const filtered = q
+      ? all.filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
+      : all;
+    sendJson(res, 200, { total: all.length, skills: filtered });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/mcp/config') {
+    sendJson(res, 200, {
+      ...readMcpConfigMasked(),
+      andtecMcpReady: 'LIVE (Streamable HTTP /mcp + stdio)',
+      andtecMcp: getMcpServerInfo(),
+    });
+    return;
+  }
+
+  // Tasks
+  if (method === 'GET' && pathname === '/api/tasks') {
+    const tasks = dbAll('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT 200');
+    sendJson(res, 200, { tasks });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/tasks') {
+    const body = await readJsonBody(req);
+    const id = `tsk_${crypto.randomBytes(5).toString('hex')}`;
+    const now = new Date().toISOString();
+    dbRun(
+      `INSERT INTO tasks (id, workspace_slug, title, goal, status, mode, token_budget, tokens_used, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'queued', ?, ?, 0, ?, ?)`,
+      id,
+      body.workspace_slug || 'example-reference',
+      body.title || 'Security Assessment Task',
+      body.goal || '',
+      body.mode || 'manual',
+      Number(body.token_budget || 250000),
+      now,
+      now,
+    );
+    const task = dbGet('SELECT * FROM tasks WHERE id = ?', id);
+    broadcast('tasks_updated', task);
+    sendJson(res, 201, { task });
+    return;
+  }
+
+  const taskPatchMatch = pathname.match(/^\/api\/tasks\/([^/]+)$/);
+  if (method === 'PATCH' && taskPatchMatch) {
+    const existing = dbGet('SELECT * FROM tasks WHERE id = ?', taskPatchMatch[1]);
+    if (!existing) return sendJson(res, 404, { error: 'Task not found' });
+    const body = await readJsonBody(req);
+    dbRun(
+      'UPDATE tasks SET title = ?, goal = ?, status = ?, updated_at = ? WHERE id = ?',
+      body.title ?? existing.title,
+      body.goal ?? existing.goal,
+      body.status ?? existing.status,
+      new Date().toISOString(),
+      existing.id,
+    );
+    const task = dbGet('SELECT * FROM tasks WHERE id = ?', existing.id);
+    broadcast('tasks_updated', task);
+    sendJson(res, 200, { task });
+    return;
+  }
+
+  // Autopilot
+  if (method === 'GET' && pathname === '/api/autopilot/status') {
+    sendJson(res, 200, getAutopilotStatus());
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/autopilot/start') {
+    const body = await readJsonBody(req);
+    sendJson(
+      res,
+      200,
+      startAutopilot({
+        workspaceSlug: body.workspaceSlug || getProxyStatus().activeWorkspaceSlug,
+        goal: body.goal || '',
+        tokenBudget: Number(body.tokenBudget || 150000),
+        maxIterations: Number(body.maxIterations || 4),
+        allowActiveTools: Boolean(body.allowActiveTools),
+      }),
+    );
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/autopilot/stop') {
+    sendJson(res, 200, stopAutopilot());
+    return;
+  }
+
+  // LLM Providers, Models, Recordings & Usage
+  if (method === 'GET' && pathname === '/api/llm/providers') {
+    sendJson(res, 200, { providers: listProviders() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/llm/providers') {
+    const body = await readJsonBody(req);
+    const provider = createProvider(body);
+    sendJson(res, 201, { provider });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/llm/models/discover') {
+    const body = await readJsonBody(req);
+    const result = await fetchProviderModels(body);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const providerModelsMatch = pathname.match(/^\/api\/llm\/providers\/([^/]+)\/models$/);
+  if (method === 'POST' && providerModelsMatch) {
+    const result = await fetchProviderModels({ providerId: providerModelsMatch[1] });
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const providerTestMatch = pathname.match(/^\/api\/llm\/providers\/([^/]+)\/test$/);
+  if (method === 'POST' && providerTestMatch) {
+    const body = await readJsonBody(req);
+    const result = await testProviderConnection(providerTestMatch[1], body);
+    sendJson(res, 200, result);
+    return;
+  }
+
+  const providerItemMatch = pathname.match(/^\/api\/llm\/providers\/([^/]+)$/);
+  if (method === 'PATCH' && providerItemMatch) {
+    const body = await readJsonBody(req);
+    const updated = updateProvider(providerItemMatch[1], body);
+    if (!updated) return sendJson(res, 404, { error: 'Provider not found' });
+    sendJson(res, 200, { provider: updated });
+    return;
+  }
+
+  if (method === 'DELETE' && providerItemMatch) {
+    const deleted = deleteProvider(providerItemMatch[1]);
+    if (!deleted) return sendJson(res, 404, { error: 'Provider not found' });
+    broadcast('agents_updated', listAgentsFormatted());
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/llm/recordings') {
+    const recordings = dbAll('SELECT * FROM llm_recordings ORDER BY created_at DESC LIMIT 100');
+    sendJson(res, 200, { recordings });
+    return;
+  }
+
+  const recordingDetailMatch = pathname.match(/^\/api\/llm\/recordings\/([^/]+)$/);
+  if (method === 'GET' && recordingDetailMatch) {
+    const recording = dbGet('SELECT * FROM llm_recordings WHERE id = ?', recordingDetailMatch[1]);
+    if (!recording) return sendJson(res, 404, { error: 'Recording not found' });
+    sendJson(res, 200, { recording });
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/llm/usage') {
+    const range = urlObj.searchParams.get('range') || '30d';
+    sendJson(res, 200, getLlmUsageSummary(range));
+    return;
+  }
+
+  // Chat
+  if (method === 'GET' && pathname === '/api/chat') {
+    const ws = urlObj.searchParams.get('workspace') || null;
+    const messages = ws
+      ? dbAll('SELECT * FROM chat_messages WHERE workspace_slug = ? ORDER BY id ASC LIMIT 200', ws)
+      : dbAll('SELECT * FROM chat_messages ORDER BY id ASC LIMIT 200');
+    sendJson(res, 200, { messages });
+    return;
+  }
+
+  if (method === 'DELETE' && pathname === '/api/chat') {
+    const ws = urlObj.searchParams.get('workspace') || null;
+    if (ws) {
+      dbRun('DELETE FROM chat_messages WHERE workspace_slug = ?', ws);
+    } else {
+      dbRun('DELETE FROM chat_messages');
+    }
+    broadcast('chat_message', { cleared: true });
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/chat') {
+    const body = await readJsonBody(req);
+    const content = String(body.content || '').trim();
+    if (!content) return sendJson(res, 400, { error: 'Message content is required' });
+    const wsSlug = body.workspace_slug || getProxyStatus().activeWorkspaceSlug || null;
+    const agentId = body.agent_id || 'main-agent';
+    const sender = body.sender || 'operator';
+    const now = new Date().toISOString();
+
+    const resIns = dbRun(
+      `INSERT INTO chat_messages (workspace_slug, task_id, agent_id, sender, content, meta_json, created_at)
+       VALUES (?, ?, ?, ?, ?, '{}', ?)`,
+      wsSlug,
+      body.task_id || null,
+      agentId,
+      sender,
+      content,
+      now,
+    );
+    const userMsg = dbGet('SELECT * FROM chat_messages WHERE id = ?', resIns.lastInsertRowid);
+    broadcast('chat_message', userMsg);
+
+    if (sender !== 'operator' || body.invokeLlm === false) {
+      sendJson(res, 201, { message: userMsg });
+      return;
+    }
+
+    const agentRow = dbGet('SELECT * FROM agents WHERE id = ?', agentId);
+    const wsRow = wsSlug ? dbGet('SELECT * FROM workspaces WHERE slug = ?', wsSlug) : null;
+    const wsContext = wsRow
+      ? [
+          `Active workspace: ${wsRow.slug} (Lane: ${wsRow.lane}, Mode: ${wsRow.mode})`,
+          `Authorization: ${wsRow.authorization}`,
+          `In-Scope: ${wsRow.in_scope_json}`,
+          `Out-of-Scope: ${wsRow.out_of_scope_json}`,
+          `Forbidden tools: ${wsRow.forbidden_tools_json}`,
+        ].join('\n')
+      : 'Active workspace: none selected (loopback testing only).';
+
+    const systemPrompt = [
+      `You are "${agentRow?.name || agentId}" inside ANDTEC Swarm, an evidence-first bug bounty workbench.`,
+      agentRow?.system_prompt || '',
+      wsContext,
+      'Always respect deny-wins scope rules and keep guidance concise and actionable.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const historyRows = (
+      wsSlug
+        ? dbAll(
+            `SELECT sender, content FROM chat_messages
+             WHERE workspace_slug = ? AND sender IN ('operator', 'agent')
+             ORDER BY id DESC LIMIT 12`,
+            wsSlug,
+          )
+        : dbAll(
+            `SELECT sender, content FROM chat_messages
+             WHERE workspace_slug IS NULL AND sender IN ('operator', 'agent')
+             ORDER BY id DESC LIMIT 12`,
+          )
+    ).reverse();
+
+    const llmMessages = [
+      { role: 'system', content: systemPrompt },
+      ...historyRows.map((m) => ({
+        role: m.sender === 'agent' ? 'assistant' : 'user',
+        content: m.content,
+      })),
+    ];
+
+    try {
+      const result = await runAgentTurn({
+        agentId,
+        workspaceSlug: wsSlug,
+        taskId: body.task_id || null,
+        providerId: body.provider_id || null,
+        model: body.model || null,
+        messages: llmMessages,
+        maxSteps: 6,
+        allowTools: body.allowTools !== false,
+        allowActiveTools: body.allowActiveTools !== false,
+      });
+
+      const replyIns = dbRun(
+        `INSERT INTO chat_messages (workspace_slug, task_id, agent_id, sender, content, meta_json, created_at)
+         VALUES (?, ?, ?, 'agent', ?, ?, ?)`,
+        wsSlug,
+        body.task_id || null,
+        agentId,
+        result.content || '(empty response)',
+        JSON.stringify({
+          model: result.model,
+          provider: result.provider,
+          usage: result.usage,
+          latencyMs: result.latencyMs,
+          recordingId: result.recordingId,
+          steps: result.steps || [],
+        }),
+        new Date().toISOString(),
+      );
+      const replyMsg = dbGet('SELECT * FROM chat_messages WHERE id = ?', replyIns.lastInsertRowid);
+      broadcast('chat_message', replyMsg);
+      sendJson(res, 201, {
+        message: userMsg,
+        reply: replyMsg,
+        usage: result.usage,
+        steps: result.steps || [],
+      });
+    } catch (err) {
+      const sysIns = dbRun(
+        `INSERT INTO chat_messages (workspace_slug, task_id, agent_id, sender, content, meta_json, created_at)
+         VALUES (?, ?, ?, 'system', ?, ?, ?)`,
+        wsSlug,
+        body.task_id || null,
+        agentId,
+        `LLM Error: ${err.message}`,
+        JSON.stringify({ error: err.message }),
+        new Date().toISOString(),
+      );
+      const sysMsg = dbGet('SELECT * FROM chat_messages WHERE id = ?', sysIns.lastInsertRowid);
+      broadcast('chat_message', sysMsg);
+      sendJson(res, 200, { message: userMsg, reply: sysMsg, error: err.message });
+    }
+    return;
+  }
+
+  sendJson(res, 404, { error: `API route not found: ${method} ${pathname}` });
+}
+
+export async function startAll() {
+  initDb();
+  syncAllWorkspaces();
+
+  // Default active workspace to example-reference if present so loopback testing works cleanly
+  const defaultWs = dbGet("SELECT slug FROM workspaces WHERE slug = 'example-reference'");
+  if (defaultWs) {
+    setProxyWorkspace(defaultWs.slug);
+  }
+
+  setOnWafBurst((host, code) => {
+    pauseAutopilot(`Auto-paused on WAF/rate-limit burst (${code}) from ${host}`);
+  });
+
+  startMetricsSampler(3000);
+  await startProxyServer();
+  await startOobServer();
+
+  mainServer = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+
+    if (urlObj.pathname === '/mcp') {
+      if (AUTH_TOKEN && req.headers.authorization !== `Bearer ${AUTH_TOKEN}`) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+      if (req.method === 'GET') {
+        sendJson(res, 200, getMcpServerInfo());
+        return;
+      }
+      if (req.method === 'POST') {
+        try {
+          const rpc = await readJsonBody(req);
+          const reply = await handleMcpJsonRpc(rpc);
+          if (!reply) {
+            res.writeHead(202);
+            res.end();
+          } else {
+            sendJson(res, 200, reply);
+          }
+        } catch (err) {
+          sendJson(res, err.statusCode || 400, {
+            jsonrpc: '2.0',
+            id: null,
+            error: { code: -32700, message: err.message || 'Invalid MCP request' },
+          });
+        }
+        return;
+      }
+      sendJson(res, 405, { error: 'Method not allowed on /mcp' });
+      return;
+    }
+
+    if (urlObj.pathname.startsWith('/api/')) {
+      try {
+        await handleApi(req, res, urlObj);
+      } catch (err) {
+        const status = err.statusCode || 500;
+        if (!res.headersSent) {
+          sendJson(res, status, { error: err.message || 'Internal server error' });
+        }
+      }
+      return;
+    }
+
+    if (handleStaticRequest(req, res, urlObj.pathname)) {
+      return;
+    }
+
+    sendJson(res, 404, {
+      error: 'Frontend bundle not built yet. Run: npm run build:web',
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    mainServer.once('error', reject);
+    mainServer.listen(PORT, HOST, () => {
+      mainServer.off('error', reject);
+      resolve(mainServer);
+    });
+  });
+
+  return {
+    uiUrl: `http://${HOST}:${PORT}`,
+    proxyUrl: `http://${HOST}:${PROXY_PORT}`,
+    oobUrl: `http://${HOST}:${OOB_PORT}`,
+  };
+}
+
+export async function stopAll() {
+  stopMetricsSampler();
+  stopAutopilot('Server shutdown');
+  await Promise.allSettled([
+    mainServer
+      ? new Promise((resolve) => {
+          mainServer.close(resolve);
+          mainServer.closeAllConnections?.();
+        })
+      : Promise.resolve(),
+    stopProxyServer(),
+    stopOobServer(),
+  ]);
+  mainServer = null;
+  closeDb();
+}
+
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
+if (isEntrypoint) {
+  startAll()
+    .then((urls) => {
+      console.log(`ANDTEC Swarm v${VERSION} running:`);
+      console.log(`  UI & API : ${urls.uiUrl}`);
+      console.log(`  Proxy    : ${urls.proxyUrl}`);
+      console.log(`  OOB      : ${urls.oobUrl}`);
+      console.log(`  SQLite   : journal_mode=${getJournalMode()}`);
+    })
+    .catch((err) => {
+      console.error('Failed to start ANDTEC:', err);
+      process.exit(1);
+    });
+
+  const shutdown = async () => {
+    await stopAll();
+    process.exit(0);
+  };
+  process.on('SIGINT', shutdown);
+  process.on('SIGTERM', shutdown);
+}

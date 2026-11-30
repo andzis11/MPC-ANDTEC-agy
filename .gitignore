@@ -1,0 +1,31 @@
+# Runtime databases, SQLite WAL files, and logs (contains API keys, traffic, OOB hits, findings cache)
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.log
+
+# Local credentials, environment overrides, and host-specific service files
+.env
+.env.*
+!.env.example
+.mcp.json
+mcp_config.json
+andtec-flow.service
+
+# External bug bounty reports and target artifacts (never store inside this repo)
+targets/
+reports/
+
+# Node dependencies and build outputs
+node_modules/
+web/node_modules/
+web/dist/
+.vite/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db

@@ -1,9 +1,11 @@
 <div align="center">
   <img src="web/public/andtec-logo.png" alt="ANDTEC Swarm" width="380" />
   <h1>ANDTEC Swarm (MPC-ANDTEC-agy)</h1>
+  <p><em>by <strong>andzis</strong></em></p>
   <p><strong>Local-first bug bounty control plane, scope-enforced proxy, OOB collector, and MCP server for Antigravity</strong></p>
 
   <p>
+    <img src="https://img.shields.io/badge/by-andzis-7C5CFF?style=flat-square" alt="by andzis" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/SQLite-WAL_Built--in-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
     <img src="https://img.shields.io/badge/MCP-14_Tools_%2B_2_Resources-0EA5E9?style=flat-square" alt="MCP 14 Tools" />
@@ -199,3 +201,7 @@ node --no-warnings=ExperimentalWarning server/phase3-mcp-test.mjs
 2. **No Shell Execution**: CLI tools execute via `child_process.spawn(..., { shell: false })`.
 3. **Secret Masking**: API keys saved in SQLite and credentials parsed from external `.mcp.json` files are masked before any API response reaches the UI or MCP clients.
 4. **Git Isolation**: [`.gitignore`](.gitignore) excludes `data/`, `logs/`, `*.db*`, `*.sqlite*`, `.env*`, `.mcp.json`, `mcp_config.json`, `andtec-flow.service`, `targets/`, and `reports/` so credentials, captured HTTP traffic, and private vulnerability reports never leave your local machine.
+
+---
+
+Built by **[andzis](https://github.com/andzis11)**

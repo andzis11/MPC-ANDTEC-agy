@@ -1,7 +1,6 @@
 <div align="center">
   <img src="web/public/andtec-logo.png" alt="ANDTEC Swarm" width="380" />
   <h1>ANDTEC Swarm (MPC-ANDTEC-agy)</h1>
-  <p><em>by <strong>andzis</strong></em></p>
   <p><strong>Local-first bug bounty control plane, in-scope HTTPS MITM proxy, OOB collector, and MCP server for Antigravity</strong></p>
 
   <p>

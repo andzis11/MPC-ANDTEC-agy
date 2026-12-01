@@ -54,7 +54,10 @@ export const AGENT_TOOL_DEFINITIONS = [
         properties: {
           workspaceSlug: { type: 'string' },
           type: { type: 'string' },
+          classification: { type: 'string' },
+          q: { type: 'string' },
           limit: { type: 'integer' },
+          offset: { type: 'integer' },
         },
       },
     },
@@ -279,7 +282,6 @@ async function waitForToolRun(runId, timeoutMs = 45000) {
 
 export async function executeAgentTool(name, args = {}, ctx = {}) {
   const wsSlug = args.workspaceSlug || args.slug || ctx.workspaceSlug || null;
-  const catalog = getToolCatalog();
 
   switch (name) {
     case 'get_workspace_info': {
@@ -313,18 +315,28 @@ export async function executeAgentTool(name, args = {}, ctx = {}) {
     }
 
     case 'list_assets': {
-      const limit = Math.min(Number(args.limit || 50), 100);
+      const limit = Math.min(Math.max(1, Number(args.limit || 50)), 200);
+      const offset = Math.max(0, Number(args.offset || 0));
       const clauses = [];
       const params = [];
       if (wsSlug) { clauses.push('workspace_slug = ?'); params.push(wsSlug); }
       if (args.type) { clauses.push('type = ?'); params.push(args.type); }
+      if (args.classification) { clauses.push('classification = ?'); params.push(args.classification); }
+      if (args.q) {
+        const pat = `%${String(args.q).toLowerCase()}%`;
+        clauses.push('(LOWER(value) LIKE ? OR LOWER(cname) LIKE ? OR LOWER(tech_json) LIKE ? OR LOWER(tags_json) LIKE ?)');
+        params.push(pat, pat, pat, pat);
+      }
       const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+      const total = Number(dbGet(`SELECT COUNT(*) AS count FROM assets ${where}`, ...params)?.count || 0);
       const assets = dbAll(
-        `SELECT id, workspace_slug, type, value, source, status_code, last_seen_at FROM assets ${where} ORDER BY last_seen_at DESC LIMIT ?`,
+        `SELECT id, workspace_slug, type, value, source, status_code, tech_json, classification, cname, tags_json, notes, last_seen_at
+         FROM assets ${where} ORDER BY last_seen_at DESC, id DESC LIMIT ? OFFSET ?`,
         ...params,
         limit,
+        offset,
       );
-      return { count: assets.length, assets };
+      return { count: assets.length, total, limit, offset, assets };
     }
 
     case 'query_traffic': {
@@ -397,6 +409,7 @@ export async function executeAgentTool(name, args = {}, ctx = {}) {
 
     case 'run_tool': {
       const toolName = String(args.toolName || '').trim();
+      const catalog = getToolCatalog();
       const spec = catalog.find((t) => t.name === toolName);
       if (
         ctx.allowActiveTools === false &&

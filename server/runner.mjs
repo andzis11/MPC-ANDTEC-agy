@@ -2,6 +2,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getRootCaPaths } from './ca.mjs';
 import {
   BUGBOUNTY_ROOT,
   HOST,
@@ -73,6 +74,9 @@ const TOOL_SPECS = [
 
 const activeChildren = new Map();
 const liveOutputBuffers = new Map();
+let catalogCache = null;
+let catalogCacheTs = 0;
+const CATALOG_TTL_MS = 60_000;
 
 function resolveBinary(spec) {
   if (spec.pythonScript) {
@@ -88,8 +92,12 @@ function resolveBinary(spec) {
   }
 }
 
-export function getToolCatalog() {
-  return TOOL_SPECS.map((spec) => {
+export function getToolCatalog(forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && catalogCache && now - catalogCacheTs < CATALOG_TTL_MS) {
+    return catalogCache;
+  }
+  catalogCache = TOOL_SPECS.map((spec) => {
     const resolvedPath = resolveBinary(spec);
     return {
       name: spec.name,
@@ -101,6 +109,8 @@ export function getToolCatalog() {
       binaryPath: resolvedPath,
     };
   });
+  catalogCacheTs = now;
+  return catalogCache;
 }
 
 function extractTargetArgs(args) {
@@ -251,11 +261,16 @@ export function runTool({
   };
   if (useProxy && spec.network) {
     const proxyUrl = `http://${HOST}:${PROXY_PORT}`;
+    const { certPath } = getRootCaPaths();
     env.HTTP_PROXY = proxyUrl;
     env.HTTPS_PROXY = proxyUrl;
     env.http_proxy = proxyUrl;
     env.https_proxy = proxyUrl;
     env.NO_PROXY = `${HOST}:${PORT},${HOST}:${OOB_PORT}`;
+    if (fs.existsSync(certPath)) {
+      env.NODE_EXTRA_CA_CERTS = certPath;
+      env.ANDTEC_CA_CERT = certPath;
+    }
   }
 
   dbRun(

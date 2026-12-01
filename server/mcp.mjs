@@ -37,13 +37,14 @@ export const MCP_TOOLS = [
   fromAgentTool('andtec_list_assets', 'list_assets'),
   makeTool(
     'andtec_import_assets',
-    'Import and deduplicate subdomains, URLs, HAR entries, or JSONL recon results into a workspace asset table.',
+    'Import and deduplicate subdomains, URLs, HAR entries, JSONL, OpenAPI/Swagger specs, Next.js _buildManifest.js, or GraphQL operations into a workspace asset table.',
     {
       type: 'object',
       properties: {
         workspaceSlug: { type: 'string' },
-        content: { type: 'string', description: 'Raw plain text, HAR JSON, or JSON/JSONL lines' },
-        format: { type: 'string', enum: ['auto', 'text', 'har', 'json'] },
+        content: { type: 'string', description: 'Raw plain text, HAR JSON, JSON/JSONL, OpenAPI JSON, Next.js manifest, or GraphQL operations' },
+        format: { type: 'string', enum: ['auto', 'text', 'har', 'json', 'openapi', 'nextjs', 'graphql'] },
+        baseUrl: { type: 'string', description: 'Optional base URL for relative OpenAPI, Next.js, or GraphQL imports' },
       },
       required: ['workspaceSlug', 'content'],
     },
@@ -140,6 +141,7 @@ async function dispatchMcpTool(name, args = {}) {
         workspaceSlug: args.workspaceSlug || activeWs || 'example-reference',
         content: args.content || '',
         format: args.format || 'auto',
+        baseUrl: args.baseUrl || '',
         source: 'mcp',
       });
     } else if (TOOL_ALIAS[name]) {

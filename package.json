@@ -10,6 +10,7 @@
     "build:web": "node web/node_modules/vite/bin/vite.js build web",
     "dev:web": "node web/node_modules/vite/bin/vite.js web",
     "test:smoke": "node --no-warnings=ExperimentalWarning server/smoke-test.mjs",
+    "test:phase4": "node --no-warnings=ExperimentalWarning server/phase4-upgrade-test.mjs",
     "bg:start": "systemctl --user start andtec-flow.service",
     "bg:stop": "systemctl --user stop andtec-flow.service",
     "bg:restart": "systemctl --user restart andtec-flow.service",

@@ -15,6 +15,10 @@ import { syncWorkspaceFindings } from './findings.mjs';
 import { parseScopeMarkdown } from './scope.mjs';
 
 let cachedSkills = null;
+const lastSyncSignature = new Map();
+let activeWatchSlug = null;
+let activeWatchers = [];
+let watchDebounceTimer = null;
 
 function readIfExists(filePath) {
   try {
@@ -24,11 +28,41 @@ function readIfExists(filePath) {
   }
 }
 
-function countDirFiles(dirPath) {
+function statMtime(p) {
   try {
-    return fs.readdirSync(dirPath, { withFileTypes: true })
-      .filter((d) => d.isFile() && d.name !== '.gitkeep')
-      .length;
+    return Math.floor(fs.statSync(p).mtimeMs);
+  } catch {
+    return 0;
+  }
+}
+
+function computeWorkspaceSignature(dir) {
+  return [
+    statMtime(dir),
+    statMtime(path.join(dir, 'PROJECT.md')),
+    statMtime(path.join(dir, 'scope.md')),
+    statMtime(path.join(dir, 'execution-ledger.md')),
+    statMtime(path.join(dir, 'recon')),
+    statMtime(path.join(dir, 'poc')),
+    statMtime(path.join(dir, 'report')),
+    statMtime(path.join(dir, 'findings')),
+  ].join(':');
+}
+
+function countDirFiles(dirPath, depth = 0) {
+  if (depth > 3) return 0;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    let count = 0;
+    for (const d of entries) {
+      if (d.name === '.gitkeep' || d.name === '.git' || d.name === 'node_modules') continue;
+      if (d.isFile()) {
+        count += 1;
+      } else if (d.isDirectory() && depth < 3) {
+        count += countDirFiles(path.join(dirPath, d.name), depth + 1);
+      }
+    }
+    return count;
   } catch {
     return 0;
   }
@@ -54,16 +88,39 @@ function countLedgerRows(ledgerText) {
   for (const raw of ledgerText.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line.startsWith('|')) continue;
-    if (line.startsWith('| Phase') || line.startsWith('|---')) continue;
+    if (/^\|\s*(Phase|Step|Date|---)/i.test(line)) continue;
     rows += 1;
   }
   return rows;
+}
+
+function safeJson(raw, fallback) {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function formatWorkspaceRow(w) {
+  if (!w) return null;
+  return {
+    ...w,
+    in_scope: safeJson(w.in_scope_json, []),
+    out_of_scope: safeJson(w.out_of_scope_json, []),
+    forbidden_tools: safeJson(w.forbidden_tools_json, []),
+    custom_headers: safeJson(w.custom_headers_json, {}),
+    max_rps: Number(w.max_rps || 0),
+    mitm_enabled: Number(w.mitm_enabled ?? 1) !== 0,
+  };
 }
 
 export function syncWorkspace(slug) {
   const dir = path.join(TARGETS_ROOT, slug);
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return null;
 
+  const existing = dbGet('SELECT custom_headers_json, max_rps, mitm_enabled FROM workspaces WHERE slug = ?', slug);
+  const existingHeaders = safeJson(existing?.custom_headers_json, {});
   const projectText = readIfExists(path.join(dir, 'PROJECT.md'));
   const scopeText = readIfExists(path.join(dir, 'scope.md'));
   const ledgerText = readIfExists(path.join(dir, 'execution-ledger.md'));
@@ -75,12 +132,19 @@ export function syncWorkspace(slug) {
   const reportFiles = countDirFiles(path.join(dir, 'report'));
   const now = new Date().toISOString();
 
+  const mergedHeaders = { ...(scope.customHeaders || {}), ...existingHeaders };
+  const resolvedMaxRps = existing && Number(existing.max_rps) > 0
+    ? Number(existing.max_rps)
+    : Number(scope.maxRps || 0);
+  const resolvedMitm = existing ? (Number(existing.mitm_enabled ?? 1) !== 0 ? 1 : 0) : 1;
+
   dbRun(
     `INSERT INTO workspaces
       (slug, path, lane, mode, authorization, lifecycle_status, target_summary,
        in_scope_json, out_of_scope_json, forbidden_tools_json, no_automated_scans,
+       custom_headers_json, max_rps, mitm_enabled,
        ledger_rows, recon_files, poc_files, report_files, last_synced_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(slug) DO UPDATE SET
        path = excluded.path,
        lane = excluded.lane,
@@ -92,6 +156,9 @@ export function syncWorkspace(slug) {
        out_of_scope_json = excluded.out_of_scope_json,
        forbidden_tools_json = excluded.forbidden_tools_json,
        no_automated_scans = excluded.no_automated_scans,
+       custom_headers_json = excluded.custom_headers_json,
+       max_rps = excluded.max_rps,
+       mitm_enabled = excluded.mitm_enabled,
        ledger_rows = excluded.ledger_rows,
        recon_files = excluded.recon_files,
        poc_files = excluded.poc_files,
@@ -108,6 +175,9 @@ export function syncWorkspace(slug) {
     JSON.stringify(scope.outOfScope),
     JSON.stringify(scope.forbiddenTools),
     scope.noAutomatedScanners ? 1 : 0,
+    JSON.stringify(mergedHeaders),
+    resolvedMaxRps,
+    resolvedMitm,
     ledgerRows,
     reconFiles,
     pocFiles,
@@ -116,30 +186,53 @@ export function syncWorkspace(slug) {
   );
 
   for (const pat of scope.inScope) {
-    const assetType = pat.startsWith('*.') ? 'wildcard' : 'root_domain';
+    let assetType = pat.startsWith('*.') ? 'wildcard' : 'root_domain';
+    let assetVal = pat;
+    let classification = '';
+    if (pat.includes('/')) {
+      assetVal = `https://${pat}`;
+      if (pat.startsWith('github.com/') || pat.startsWith('gitlab.com/')) {
+        assetType = 'repo';
+        classification = 'repo';
+      } else {
+        assetType = 'endpoint';
+      }
+    }
     dbRun(
-      `INSERT INTO assets (workspace_slug, type, value, source, status_code, tech_json, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, 'scope', NULL, '[]', ?, ?)
+      `INSERT INTO assets (workspace_slug, type, value, source, status_code, tech_json, classification, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, 'scope', NULL, '[]', ?, ?, ?)
        ON CONFLICT(workspace_slug, type, value) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
       slug,
       assetType,
-      pat,
+      assetVal,
+      classification,
       now,
       now,
     );
   }
 
   syncWorkspaceFindings(slug);
+  lastSyncSignature.set(slug, computeWorkspaceSignature(dir));
   return dbGet('SELECT * FROM workspaces WHERE slug = ?', slug);
 }
 
-export function syncAllWorkspaces() {
+export function syncAllWorkspaces({ force = false } = {}) {
   if (!fs.existsSync(TARGETS_ROOT)) return [];
   const entries = fs.readdirSync(TARGETS_ROOT, { withFileTypes: true });
+  const existingSlugs = new Set(dbAll('SELECT slug FROM workspaces').map((r) => r.slug));
   const synced = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
+    const dir = path.join(TARGETS_ROOT, entry.name);
+    const sig = computeWorkspaceSignature(dir);
+    if (!force && existingSlugs.has(entry.name) && lastSyncSignature.get(entry.name) === sig) {
+      const cachedRow = dbGet('SELECT * FROM workspaces WHERE slug = ?', entry.name);
+      if (cachedRow) {
+        synced.push(cachedRow);
+        continue;
+      }
+    }
     const row = syncWorkspace(entry.name);
     if (row) synced.push(row);
   }
@@ -147,13 +240,119 @@ export function syncAllWorkspaces() {
   return synced;
 }
 
+export function updateWorkspaceProxyConfig(slug, { custom_headers, max_rps, mitm_enabled } = {}) {
+  const existing = dbGet('SELECT * FROM workspaces WHERE slug = ?', slug);
+  if (!existing) return null;
+
+  let nextHeadersJson = existing.custom_headers_json || '{}';
+  if (custom_headers !== undefined) {
+    if (typeof custom_headers !== 'object' || custom_headers === null || Array.isArray(custom_headers)) {
+      throw Object.assign(new Error('custom_headers must be a JSON object of key/value strings.'), { statusCode: 400 });
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(custom_headers)) {
+      const key = String(k || '').trim();
+      const val = String(v ?? '').trim();
+      if (!key) continue;
+      if (!/^[A-Za-z0-9-]+$/.test(key)) {
+        throw Object.assign(new Error(`Invalid HTTP header name: "${key}"`), { statusCode: 400 });
+      }
+      clean[key] = val;
+    }
+    nextHeadersJson = JSON.stringify(clean);
+  }
+
+  let nextMaxRps = Number(existing.max_rps || 0);
+  if (max_rps !== undefined) {
+    const n = Number(max_rps);
+    if (!Number.isFinite(n) || n < 0 || n > 1000) {
+      throw Object.assign(new Error('max_rps must be a number between 0 and 1000.'), { statusCode: 400 });
+    }
+    nextMaxRps = n;
+  }
+
+  let nextMitm = Number(existing.mitm_enabled ?? 1);
+  if (mitm_enabled !== undefined) {
+    nextMitm = mitm_enabled ? 1 : 0;
+  }
+
+  dbRun(
+    'UPDATE workspaces SET custom_headers_json = ?, max_rps = ?, mitm_enabled = ?, last_synced_at = ? WHERE slug = ?',
+    nextHeadersJson,
+    nextMaxRps,
+    nextMitm,
+    new Date().toISOString(),
+    slug,
+  );
+  broadcast('workspaces_synced', { slug });
+  return getWorkspace(slug);
+}
+
+export function stopWatchingWorkspace() {
+  if (watchDebounceTimer) {
+    clearTimeout(watchDebounceTimer);
+    watchDebounceTimer = null;
+  }
+  for (const w of activeWatchers) {
+    try {
+      w.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+  activeWatchers = [];
+  activeWatchSlug = null;
+}
+
+export function watchWorkspace(slug) {
+  if (!slug) {
+    stopWatchingWorkspace();
+    return;
+  }
+  if (activeWatchSlug === slug && activeWatchers.length > 0) return;
+  stopWatchingWorkspace();
+
+  const dir = path.join(TARGETS_ROOT, slug);
+  if (!fs.existsSync(dir)) return;
+
+  activeWatchSlug = slug;
+  const triggerSync = () => {
+    if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+    watchDebounceTimer = setTimeout(() => {
+      watchDebounceTimer = null;
+      try {
+        if (activeWatchSlug === slug && fs.existsSync(dir)) {
+          syncWorkspace(slug);
+          broadcast('workspaces_synced', { slug });
+        }
+      } catch {
+        // ignore transient filesystem race during edits
+      }
+    }, 400);
+    watchDebounceTimer.unref?.();
+  };
+
+  const watchDirs = [
+    dir,
+    path.join(dir, 'recon'),
+    path.join(dir, 'poc'),
+    path.join(dir, 'report'),
+    path.join(dir, 'findings'),
+  ];
+  for (const d of watchDirs) {
+    if (!fs.existsSync(d)) continue;
+    try {
+      const watcher = fs.watch(d, { persistent: false }, triggerSync);
+      watcher.on('error', () => {});
+      activeWatchers.push(watcher);
+    } catch {
+      // fs.watch may be unsupported on some mount paths; degrade gracefully
+    }
+  }
+}
+
 export function listWorkspaces() {
-  return dbAll('SELECT * FROM workspaces ORDER BY slug ASC').map((w) => ({
-    ...w,
-    in_scope: safeJson(w.in_scope_json, []),
-    out_of_scope: safeJson(w.out_of_scope_json, []),
-    forbidden_tools: safeJson(w.forbidden_tools_json, []),
-  }));
+  return dbAll('SELECT * FROM workspaces ORDER BY slug ASC').map(formatWorkspaceRow);
 }
 
 export function getWorkspace(slug) {
@@ -161,22 +360,11 @@ export function getWorkspace(slug) {
   if (!row) return null;
   const dir = path.join(TARGETS_ROOT, slug);
   return {
-    ...row,
-    in_scope: safeJson(row.in_scope_json, []),
-    out_of_scope: safeJson(row.out_of_scope_json, []),
-    forbidden_tools: safeJson(row.forbidden_tools_json, []),
+    ...formatWorkspaceRow(row),
     project_md: readIfExists(path.join(dir, 'PROJECT.md')),
     scope_md: readIfExists(path.join(dir, 'scope.md')),
     execution_ledger_md: readIfExists(path.join(dir, 'execution-ledger.md')),
   };
-}
-
-function safeJson(raw, fallback) {
-  try {
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
 }
 
 export function readHuntRegistry() {
@@ -302,7 +490,7 @@ export async function createWorkspace({ name, lane = 'WEB', mode = 'bug-bounty/V
   const ws = syncWorkspace(cleanName);
   const validation = await validateWorkspace(cleanName);
   broadcast('workspaces_synced', { count: dbAll('SELECT slug FROM workspaces').length });
-  return { workspace: ws, validation, output: res.stdout };
+  return { workspace: formatWorkspaceRow(ws), validation, output: res.stdout };
 }
 
 export async function validateWorkspace(slug) {

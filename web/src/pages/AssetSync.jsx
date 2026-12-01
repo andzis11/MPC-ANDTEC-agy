@@ -7,6 +7,7 @@ export function AssetSync({ workspaces = [], activeWorkspace, onRefresh }) {
   const [syncMsg, setSyncMsg] = useState('');
   const [targetWs, setTargetWs] = useState(activeWorkspace || 'example-reference');
   const [format, setFormat] = useState('auto');
+  const [baseUrl, setBaseUrl] = useState('');
   const [content, setContent] = useState('');
   const [importResult, setImportResult] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -46,7 +47,9 @@ export function AssetSync({ workspaces = [], activeWorkspace, onRefresh }) {
     reader.onload = () => {
       setContent(String(reader.result || ''));
       if (file.name.endsWith('.har')) setFormat('har');
-      else if (file.name.endsWith('.json') || file.name.endsWith('.jsonl')) setFormat('json');
+      else if (file.name.includes('buildManifest') || file.name.endsWith('.js')) setFormat('auto');
+      else if (file.name.endsWith('.graphql') || file.name.endsWith('.gql')) setFormat('graphql');
+      else if (file.name.endsWith('.json') || file.name.endsWith('.jsonl')) setFormat('auto');
     };
     reader.readAsText(file);
   };
@@ -58,7 +61,7 @@ export function AssetSync({ workspaces = [], activeWorkspace, onRefresh }) {
     try {
       const res = await api('/api/assets/import', {
         method: 'POST',
-        body: { workspaceSlug: targetWs, content, format },
+        body: { workspaceSlug: targetWs, content, format, baseUrl: baseUrl.trim() },
       });
       setImportResult(res);
       onRefresh?.();
@@ -115,16 +118,16 @@ export function AssetSync({ workspaces = [], activeWorkspace, onRefresh }) {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-semibold text-white">
             <Upload className="h-4 w-4 text-sky-400" />
-            <span>Bulk Asset Importer (Subfinder / Httpx / HAR / JSONL)</span>
+            <span>Bulk Asset Importer (Subfinder / Httpx / HAR / OpenAPI / Next.js / GraphQL)</span>
           </div>
           <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-sky-500 cursor-pointer">
             <FileUp className="h-3.5 w-3.5 text-sky-400" />
-            Load .txt / .json / .har
-            <input type="file" accept=".txt,.json,.jsonl,.har" onChange={handleFileUpload} className="hidden" />
+            Load File
+            <input type="file" accept=".txt,.json,.jsonl,.har,.js,.graphql,.gql" onChange={handleFileUpload} className="hidden" />
           </label>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
           <select
             value={targetWs}
             onChange={(e) => setTargetWs(e.target.value)}
@@ -143,14 +146,23 @@ export function AssetSync({ workspaces = [], activeWorkspace, onRefresh }) {
             <option value="text">Plain Text (subfinder / httpx / URLs)</option>
             <option value="har">HAR Archive (HTTP Archive JSON)</option>
             <option value="json">JSON / JSONL (httpx -json / subfinder -json)</option>
+            <option value="openapi">OpenAPI 3.x / Swagger 2.0 JSON</option>
+            <option value="nextjs">Next.js _buildManifest.js</option>
+            <option value="graphql">GraphQL (Introspection / SDL / Bundle Ops)</option>
           </select>
+          <input
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            placeholder="Base URL (optional)"
+            className="rounded-xl border border-slate-800 bg-[#0B0E17] px-3 py-2 font-mono text-xs text-slate-100"
+          />
         </div>
 
         <textarea
           rows={7}
           value={content}
           onChange={(e) => setContent(e.target.value)}
-          placeholder={'Paste subdomains, URLs, httpx output, JSONL, or HAR JSON here...\napi.example.com\nhttps://app.example.com/v2/users [200]'}
+          placeholder={'Paste subdomains, URLs, httpx output, HAR JSON, OpenAPI 3 JSON, Next.js _buildManifest.js, or GraphQL operations...'}
           className="w-full rounded-xl border border-slate-800 bg-[#0B0E17] p-3 font-mono text-xs text-slate-100 focus:outline-none"
         />
 

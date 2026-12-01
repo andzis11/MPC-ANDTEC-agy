@@ -148,6 +148,9 @@ CREATE TABLE IF NOT EXISTS workspaces (
   out_of_scope_json TEXT NOT NULL DEFAULT '[]',
   forbidden_tools_json TEXT NOT NULL DEFAULT '[]',
   no_automated_scans INTEGER NOT NULL DEFAULT 0,
+  custom_headers_json TEXT NOT NULL DEFAULT '{}',
+  max_rps REAL NOT NULL DEFAULT 0,
+  mitm_enabled INTEGER NOT NULL DEFAULT 1,
   ledger_rows INTEGER NOT NULL DEFAULT 0,
   recon_files INTEGER NOT NULL DEFAULT 0,
   poc_files INTEGER NOT NULL DEFAULT 0,
@@ -163,6 +166,10 @@ CREATE TABLE IF NOT EXISTS assets (
   source TEXT NOT NULL DEFAULT 'manual',
   status_code INTEGER,
   tech_json TEXT NOT NULL DEFAULT '[]',
+  classification TEXT NOT NULL DEFAULT '',
+  cname TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  notes TEXT NOT NULL DEFAULT '',
   first_seen_at TEXT NOT NULL,
   last_seen_at TEXT NOT NULL,
   UNIQUE(workspace_slug, type, value)
@@ -200,6 +207,7 @@ CREATE TABLE IF NOT EXISTS traffic_logs (
   duration_ms INTEGER NOT NULL DEFAULT 0,
   paused_flag INTEGER NOT NULL DEFAULT 0,
   in_scope_flag INTEGER NOT NULL DEFAULT 1,
+  mitm_flag INTEGER NOT NULL DEFAULT 0,
   replayed_from TEXT,
   created_at TEXT NOT NULL
 );
@@ -378,6 +386,36 @@ function ensureColumns(db) {
   }
   if (!apCols.has('trace_json')) {
     db.exec("ALTER TABLE autopilot_runs ADD COLUMN trace_json TEXT NOT NULL DEFAULT '[]';");
+  }
+
+  const wsCols = new Set(db.prepare('PRAGMA table_info(workspaces)').all().map((r) => r.name));
+  if (!wsCols.has('custom_headers_json')) {
+    db.exec("ALTER TABLE workspaces ADD COLUMN custom_headers_json TEXT NOT NULL DEFAULT '{}';");
+  }
+  if (!wsCols.has('max_rps')) {
+    db.exec('ALTER TABLE workspaces ADD COLUMN max_rps REAL NOT NULL DEFAULT 0;');
+  }
+  if (!wsCols.has('mitm_enabled')) {
+    db.exec('ALTER TABLE workspaces ADD COLUMN mitm_enabled INTEGER NOT NULL DEFAULT 1;');
+  }
+
+  const assetCols = new Set(db.prepare('PRAGMA table_info(assets)').all().map((r) => r.name));
+  if (!assetCols.has('classification')) {
+    db.exec("ALTER TABLE assets ADD COLUMN classification TEXT NOT NULL DEFAULT '';");
+  }
+  if (!assetCols.has('cname')) {
+    db.exec("ALTER TABLE assets ADD COLUMN cname TEXT NOT NULL DEFAULT '';");
+  }
+  if (!assetCols.has('tags_json')) {
+    db.exec("ALTER TABLE assets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]';");
+  }
+  if (!assetCols.has('notes')) {
+    db.exec("ALTER TABLE assets ADD COLUMN notes TEXT NOT NULL DEFAULT '';");
+  }
+
+  const trafficCols = new Set(db.prepare('PRAGMA table_info(traffic_logs)').all().map((r) => r.name));
+  if (!trafficCols.has('mitm_flag')) {
+    db.exec('ALTER TABLE traffic_logs ADD COLUMN mitm_flag INTEGER NOT NULL DEFAULT 0;');
   }
 }
 

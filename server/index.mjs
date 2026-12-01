@@ -11,6 +11,7 @@ import {
   startAutopilot,
   stopAutopilot,
 } from './autopilot.mjs';
+import { getRootCaDer, getRootCaPem } from './ca.mjs';
 import {
   AUTH_TOKEN,
   HOST,
@@ -61,6 +62,7 @@ import {
   replayTraffic,
   resumeProxy,
   setOnWafBurst,
+  setProxyMitm,
   setProxyStrictScope,
   setProxyWorkspace,
   startProxyServer,
@@ -74,8 +76,12 @@ import {
   listWorkspaces,
   readHuntRegistry,
   readMcpConfigMasked,
+  stopWatchingWorkspace,
   syncAllWorkspaces,
+  syncWorkspace,
+  updateWorkspaceProxyConfig,
   validateWorkspace,
+  watchWorkspace,
 } from './workspace.mjs';
 
 const MIME_TYPES = {
@@ -140,7 +146,7 @@ function getOverviewPayload() {
   const agents = listAgentsFormatted();
   const traffic = dbAll(
     `SELECT id, workspace_slug, method, scheme, host, path, url, status_code, res_bytes,
-            duration_ms, paused_flag, in_scope_flag, replayed_from, created_at
+            duration_ms, paused_flag, in_scope_flag, mitm_flag, replayed_from, created_at
      FROM traffic_logs
      ORDER BY created_at DESC
      LIMIT 25`,
@@ -257,7 +263,8 @@ async function handleApi(req, res, urlObj) {
   }
 
   if (method === 'POST' && pathname === '/api/workspaces/sync') {
-    const synced = syncAllWorkspaces();
+    const force = urlObj.searchParams.get('force') !== '0';
+    const synced = syncAllWorkspaces({ force });
     sendJson(res, 200, { count: synced.length, workspaces: listWorkspaces() });
     return;
   }
@@ -265,10 +272,23 @@ async function handleApi(req, res, urlObj) {
   if (method === 'POST' && pathname === '/api/workspaces/active') {
     const body = await readJsonBody(req);
     setProxyWorkspace(body.slug || null);
+    watchWorkspace(body.slug || null);
     if (body.strictScope !== undefined) {
       setProxyStrictScope(Boolean(body.strictScope));
     }
+    if (body.mitmEnabled !== undefined) {
+      setProxyMitm(Boolean(body.mitmEnabled));
+    }
     sendJson(res, 200, { proxy: getProxyStatus() });
+    return;
+  }
+
+  const wsSyncMatch = pathname.match(/^\/api\/workspaces\/([A-Za-z0-9._-]+)\/sync$/);
+  if (method === 'POST' && wsSyncMatch) {
+    const synced = syncWorkspace(wsSyncMatch[1]);
+    if (!synced) return sendJson(res, 404, { error: 'Workspace not found' });
+    broadcast('workspaces_synced', { slug: wsSyncMatch[1] });
+    sendJson(res, 200, { workspace: getWorkspace(wsSyncMatch[1]) });
     return;
   }
 
@@ -284,6 +304,15 @@ async function handleApi(req, res, urlObj) {
     const ws = getWorkspace(wsDetailMatch[1]);
     if (!ws) return sendJson(res, 404, { error: 'Workspace not found' });
     sendJson(res, 200, { workspace: ws });
+    return;
+  }
+
+  if (method === 'PATCH' && wsDetailMatch) {
+    const body = await readJsonBody(req);
+    const updated = updateWorkspaceProxyConfig(wsDetailMatch[1], body);
+    if (!updated) return sendJson(res, 404, { error: 'Workspace not found' });
+    broadcast('proxy_state', getProxyStatus());
+    sendJson(res, 200, { workspace: updated, proxy: getProxyStatus() });
     return;
   }
 
@@ -322,7 +351,7 @@ async function handleApi(req, res, urlObj) {
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const rows = dbAll(
       `SELECT id, workspace_slug, method, scheme, host, path, url, status_code, res_bytes,
-              duration_ms, paused_flag, in_scope_flag, replayed_from, created_at
+              duration_ms, paused_flag, in_scope_flag, mitm_flag, replayed_from, created_at
        FROM traffic_logs ${where}
        ORDER BY created_at DESC
        LIMIT ?`,
@@ -330,6 +359,41 @@ async function handleApi(req, res, urlObj) {
       limit,
     );
     sendJson(res, 200, { traffic: rows, proxy: getProxyStatus() });
+    return;
+  }
+
+  if (method === 'GET' && (pathname === '/api/proxy/ca' || pathname === '/api/proxy/ca.pem' || pathname === '/api/proxy/ca.crt')) {
+    const wantDer = urlObj.searchParams.get('format') === 'der' || pathname.endsWith('.crt');
+    if (wantDer) {
+      const der = getRootCaDer();
+      res.writeHead(200, {
+        'Content-Type': 'application/x-x509-ca-cert',
+        'Content-Disposition': 'attachment; filename="andtec-root-ca.crt"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(der);
+    } else {
+      const pem = getRootCaPem();
+      res.writeHead(200, {
+        'Content-Type': 'application/x-pem-file; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="andtec-root-ca.pem"',
+        'Cache-Control': 'no-store',
+      });
+      res.end(pem);
+    }
+    return;
+  }
+
+  if (method === 'GET' && pathname === '/api/proxy/status') {
+    sendJson(res, 200, { proxy: getProxyStatus() });
+    return;
+  }
+
+  if (method === 'POST' && pathname === '/api/proxy/config') {
+    const body = await readJsonBody(req);
+    if (body.mitmEnabled !== undefined) setProxyMitm(Boolean(body.mitmEnabled));
+    if (body.strictScope !== undefined) setProxyStrictScope(Boolean(body.strictScope));
+    sendJson(res, 200, { proxy: getProxyStatus() });
     return;
   }
 
@@ -512,6 +576,7 @@ async function handleApi(req, res, urlObj) {
       workspaceSlug: body.workspaceSlug || getProxyStatus().activeWorkspaceSlug || 'example-reference',
       content: body.content || '',
       format: body.format || 'auto',
+      baseUrl: body.baseUrl || '',
       source: body.source || 'import',
     });
     sendJson(res, 200, result);
@@ -525,13 +590,69 @@ async function handleApi(req, res, urlObj) {
   if (method === 'GET' && pathname === '/api/assets') {
     const ws = urlObj.searchParams.get('workspace') || '';
     const type = urlObj.searchParams.get('type') || '';
+    const source = urlObj.searchParams.get('source') || '';
+    const classification = urlObj.searchParams.get('classification') || '';
+    const status = urlObj.searchParams.get('status') || '';
+    const q = (urlObj.searchParams.get('q') || '').trim().toLowerCase();
+    const limit = Math.min(Math.max(1, Number(urlObj.searchParams.get('limit') || 100)), 500);
+    const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
+
     const clauses = [];
     const params = [];
     if (ws) { clauses.push('workspace_slug = ?'); params.push(ws); }
     if (type) { clauses.push('type = ?'); params.push(type); }
+    if (source) { clauses.push('source = ?'); params.push(source); }
+    if (classification) { clauses.push('classification = ?'); params.push(classification); }
+    if (status === '2xx') clauses.push('status_code BETWEEN 200 AND 299');
+    else if (status === '3xx') clauses.push('status_code BETWEEN 300 AND 399');
+    else if (status === '4xx') clauses.push('status_code BETWEEN 400 AND 499');
+    else if (status === '5xx') clauses.push('status_code >= 500');
+    else if (/^\d{3}$/.test(status)) { clauses.push('status_code = ?'); params.push(Number(status)); }
+    if (q) {
+      const pat = `%${q}%`;
+      clauses.push('(LOWER(value) LIKE ? OR LOWER(cname) LIKE ? OR LOWER(tech_json) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(notes) LIKE ?)');
+      params.push(pat, pat, pat, pat, pat);
+    }
+
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-    const assets = dbAll(`SELECT * FROM assets ${where} ORDER BY last_seen_at DESC LIMIT 500`, ...params);
-    sendJson(res, 200, { assets });
+    const total = Number(dbGet(`SELECT COUNT(*) AS count FROM assets ${where}`, ...params)?.count || 0);
+    const assets = dbAll(
+      `SELECT * FROM assets ${where} ORDER BY last_seen_at DESC, id DESC LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      offset,
+    );
+    sendJson(res, 200, { assets, total, limit, offset });
+    return;
+  }
+
+  const assetPatchMatch = pathname.match(/^\/api\/assets\/(\d+)$/);
+  if (method === 'PATCH' && assetPatchMatch) {
+    const id = Number(assetPatchMatch[1]);
+    const existing = dbGet('SELECT * FROM assets WHERE id = ?', id);
+    if (!existing) return sendJson(res, 404, { error: 'Asset not found' });
+    const body = await readJsonBody(req);
+    const nextTags = body.tags !== undefined
+      ? JSON.stringify(Array.isArray(body.tags) ? body.tags : [])
+      : (body.tags_json ?? existing.tags_json);
+    const nextTech = body.tech !== undefined
+      ? JSON.stringify(Array.isArray(body.tech) ? body.tech : [])
+      : (body.tech_json ?? existing.tech_json);
+    dbRun(
+      `UPDATE assets
+       SET classification = ?, cname = ?, status_code = ?, tech_json = ?, tags_json = ?, notes = ?, last_seen_at = ?
+       WHERE id = ?`,
+      body.classification !== undefined ? String(body.classification).trim() : existing.classification,
+      body.cname !== undefined ? String(body.cname).trim() : existing.cname,
+      body.status_code !== undefined ? body.status_code : existing.status_code,
+      nextTech,
+      nextTags,
+      body.notes !== undefined ? String(body.notes).trim() : existing.notes,
+      new Date().toISOString(),
+      id,
+    );
+    const updated = dbGet('SELECT * FROM assets WHERE id = ?', id);
+    sendJson(res, 200, { asset: updated });
     return;
   }
 
@@ -542,15 +663,27 @@ async function handleApi(req, res, urlObj) {
     const type = body.type || 'endpoint';
     const value = String(body.value || '').trim();
     if (!value) return sendJson(res, 400, { error: 'Asset value is required' });
+    const techJson = JSON.stringify(Array.isArray(body.tech) ? body.tech : []);
+    const tagsJson = JSON.stringify(Array.isArray(body.tags) ? body.tags : []);
     dbRun(
-      `INSERT INTO assets (workspace_slug, type, value, source, status_code, tech_json, first_seen_at, last_seen_at)
-       VALUES (?, ?, ?, ?, ?, '[]', ?, ?)
-       ON CONFLICT(workspace_slug, type, value) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+      `INSERT INTO assets (workspace_slug, type, value, source, status_code, tech_json, classification, cname, tags_json, notes, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(workspace_slug, type, value) DO UPDATE SET
+         status_code = COALESCE(excluded.status_code, assets.status_code),
+         classification = CASE WHEN excluded.classification != '' THEN excluded.classification ELSE assets.classification END,
+         cname = CASE WHEN excluded.cname != '' THEN excluded.cname ELSE assets.cname END,
+         notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE assets.notes END,
+         last_seen_at = excluded.last_seen_at`,
       ws,
       type,
       value,
       body.source || 'manual',
       body.status_code ?? null,
+      techJson,
+      String(body.classification || '').trim(),
+      String(body.cname || '').trim(),
+      tagsJson,
+      String(body.notes || '').trim(),
       now,
       now,
     );
@@ -946,6 +1079,7 @@ export async function startAll() {
   const defaultWs = dbGet("SELECT slug FROM workspaces WHERE slug = 'example-reference'");
   if (defaultWs) {
     setProxyWorkspace(defaultWs.slug);
+    watchWorkspace(defaultWs.slug);
   }
 
   setOnWafBurst((host, code) => {
@@ -1029,6 +1163,7 @@ export async function startAll() {
 
 export async function stopAll() {
   stopMetricsSampler();
+  stopWatchingWorkspace();
   stopAutopilot('Server shutdown');
   await Promise.allSettled([
     mainServer

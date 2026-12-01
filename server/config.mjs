@@ -17,6 +17,12 @@ export const SKILLS_ROOT = path.join(WORKFLOW_ROOT, '.omp', 'skills');
 export const MCP_JSON_PATH = path.join(WORKFLOW_ROOT, '.mcp.json');
 export const DATA_DIR = path.join(ANDTEC_ROOT, 'data');
 export const LOGS_DIR = path.join(DATA_DIR, 'logs');
+const isTempDb = (process.env.ANDTEC_DB_PATH || '').startsWith('/tmp/');
+export const CA_DIR = process.env.ANDTEC_CA_DIR
+  ? path.resolve(process.env.ANDTEC_CA_DIR)
+  : isTempDb
+    ? `/tmp/andtec-ca-${process.pid}`
+    : path.join(DATA_DIR, 'ca');
 export const WEB_DIR = path.join(ANDTEC_ROOT, 'web');
 export const WEB_DIST_DIR = path.join(WEB_DIR, 'dist');
 export const WEB_PUBLIC_DIR = path.join(WEB_DIR, 'public');
@@ -57,9 +63,10 @@ export const PORT = cli.port || Number(process.env.ANDTEC_PORT || 9787);
 export const PROXY_PORT = cli.proxyPort || Number(process.env.ANDTEC_PROXY_PORT || 9788);
 export const OOB_PORT = cli.oobPort || Number(process.env.ANDTEC_OOB_PORT || 9789);
 export const AUTH_TOKEN = !isLoopback ? process.env.ANDTEC_AUTH_TOKEN : null;
-export const VERSION = '1.0.0-flow';
+export const VERSION = '1.1.0-flow';
 
 export function ensureRuntimeDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(LOGS_DIR, { recursive: true });
+  fs.mkdirSync(CA_DIR, { recursive: true });
 }

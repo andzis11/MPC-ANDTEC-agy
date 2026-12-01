@@ -5,6 +5,7 @@ import path from 'node:path';
 import { BUGBOUNTY_ROOT, TARGETS_ROOT, WORKFLOW_ROOT } from './config.mjs';
 import { dbAll, dbGet, dbRun } from './db.mjs';
 import { broadcast } from './events.mjs';
+import { formatRedactedTrafficReceipt, redactSensitiveText } from './redact.mjs';
 
 const NON_FINDING_PREFIX = /^(SAFE-NEGATIVE-SPACE|VERIFICATION-REPORT|phase\d|tested-safe|candidates-|dashboard-api-surface|trace-|F00-session)/i;
 
@@ -215,12 +216,27 @@ export function createFinding(payload) {
   );
 
   if (payload.evidence_kind && payload.evidence_ref) {
+    const shouldRedact = payload.redact !== false;
+    let evExcerpt = String(payload.evidence_excerpt || '');
+    if (!evExcerpt && payload.evidence_kind === 'traffic') {
+      const tr = dbGet(
+        'SELECT method, url, status_code, req_headers_json, req_body, res_body FROM traffic_logs WHERE id = ?',
+        String(payload.evidence_ref),
+      );
+      if (tr) {
+        evExcerpt = shouldRedact
+          ? formatRedactedTrafficReceipt(tr)
+          : `${tr.method} ${tr.url} -> HTTP ${tr.status_code}\n${String(tr.res_body || '').slice(0, 300)}`;
+      }
+    } else if (shouldRedact && evExcerpt) {
+      evExcerpt = redactSensitiveText(evExcerpt);
+    }
     dbRun(
       'INSERT INTO finding_evidence (finding_id, kind, ref_id, excerpt, created_at) VALUES (?, ?, ?, ?, ?)',
       id,
       payload.evidence_kind,
       String(payload.evidence_ref),
-      payload.evidence_excerpt || '',
+      evExcerpt,
       now,
     );
   }
@@ -253,12 +269,14 @@ export function updateFinding(id, patch) {
     id,
   );
   if (patch.evidence_kind && patch.evidence_ref) {
+    const shouldRedact = patch.redact !== false;
+    const rawEx = String(patch.evidence_excerpt || '');
     dbRun(
       'INSERT INTO finding_evidence (finding_id, kind, ref_id, excerpt, created_at) VALUES (?, ?, ?, ?, ?)',
       id,
       patch.evidence_kind,
       String(patch.evidence_ref),
-      patch.evidence_excerpt || '',
+      shouldRedact ? redactSensitiveText(rawEx) : rawEx,
       now,
     );
   }
@@ -303,23 +321,33 @@ export async function calculateCvss(vector) {
   }
 }
 
-export function addFindingEvidence(findingId, { kind = 'traffic', ref_id, excerpt = '' } = {}) {
+export function addFindingEvidence(findingId, { kind = 'traffic', ref_id, excerpt = '', redact = true } = {}) {
   const existing = dbGet('SELECT * FROM findings WHERE id = ?', findingId);
   if (!existing) return null;
   if (!ref_id) throw new Error('Evidence ref_id is required.');
 
+  const shouldRedact = redact !== false;
   const now = new Date().toISOString();
   let finalExcerpt = String(excerpt || '');
   if (!finalExcerpt && kind === 'traffic') {
-    const tr = dbGet('SELECT method, url, status_code, res_body FROM traffic_logs WHERE id = ?', String(ref_id));
+    const tr = dbGet(
+      'SELECT method, url, status_code, req_headers_json, req_body, res_body FROM traffic_logs WHERE id = ?',
+      String(ref_id),
+    );
     if (tr) {
-      finalExcerpt = `${tr.method} ${tr.url} -> HTTP ${tr.status_code}\n${String(tr.res_body || '').slice(0, 260)}`;
+      finalExcerpt = shouldRedact
+        ? formatRedactedTrafficReceipt(tr)
+        : `${tr.method} ${tr.url} -> HTTP ${tr.status_code}\n${String(tr.res_body || '').slice(0, 300)}`;
     }
   } else if (!finalExcerpt && kind === 'oob') {
     const oh = dbGet('SELECT method, token, remote_ip, path, body FROM oob_hits WHERE id = ?', Number(ref_id));
     if (oh) {
       finalExcerpt = `${oh.method} /t/${oh.token} from ${oh.remote_ip} (${oh.path})\n${String(oh.body || '').slice(0, 200)}`;
     }
+  }
+
+  if (shouldRedact && finalExcerpt) {
+    finalExcerpt = redactSensitiveText(finalExcerpt);
   }
 
   const res = dbRun(
@@ -334,7 +362,7 @@ export function addFindingEvidence(findingId, { kind = 'traffic', ref_id, excerp
   const evidence = dbAll('SELECT * FROM finding_evidence WHERE finding_id = ? ORDER BY id DESC', findingId);
   const added = dbGet('SELECT * FROM finding_evidence WHERE id = ?', res.lastInsertRowid);
   broadcast('findings_updated', getConfirmedFindingsStats());
-  return { added, evidence };
+  return { added, evidence, redacted: shouldRedact };
 }
 
 export function deleteFindingEvidence(findingId, evidenceId) {
@@ -396,7 +424,7 @@ export function exportFindingToMarkdown(findingId) {
   if (finding.gate_status) lines.push(`- Gate: ${finding.gate_status}`);
   lines.push('', '## Summary', '', finding.summary || '(No summary provided.)');
   if (finding.poc_command) {
-    lines.push('', '## PoC Command', '', '```bash', finding.poc_command, '```');
+    lines.push('', '## PoC Command', '', '```bash', redactSensitiveText(finding.poc_command), '```');
   }
   lines.push('', '## Bound Evidence Receipts', '');
   if (evidence.length === 0) {
@@ -405,7 +433,8 @@ export function exportFindingToMarkdown(findingId) {
     for (const ev of evidence) {
       lines.push(`- **[${ev.kind}]** \`${ev.ref_id}\` (${ev.created_at})`);
       if (ev.excerpt) {
-        lines.push('  ```text', ...String(ev.excerpt).split(/\r?\n/).map((l) => `  ${l}`), '  ```');
+        const safeExcerpt = redactSensitiveText(String(ev.excerpt));
+        lines.push('  ```text', ...safeExcerpt.split(/\r?\n/).map((l) => `  ${l}`), '  ```');
       }
     }
   }

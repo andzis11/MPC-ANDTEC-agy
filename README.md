@@ -2,10 +2,11 @@
   <img src="web/public/andtec-logo.png" alt="ANDTEC Swarm" width="380" />
   <h1>ANDTEC Swarm (MPC-ANDTEC-agy)</h1>
   <p><em>by <strong>andzis</strong></em></p>
-  <p><strong>Local-first bug bounty control plane, scope-enforced proxy, OOB collector, and MCP server for Antigravity</strong></p>
+  <p><strong>Local-first bug bounty control plane, in-scope HTTPS MITM proxy, OOB collector, and MCP server for Antigravity</strong></p>
 
   <p>
     <img src="https://img.shields.io/badge/by-andzis-7C5CFF?style=flat-square" alt="by andzis" />
+    <img src="https://img.shields.io/badge/Version-v1.1.0--flow-0EA5E9?style=flat-square" alt="Version v1.1.0-flow" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/SQLite-WAL_Built--in-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
     <img src="https://img.shields.io/badge/MCP-14_Tools_%2B_2_Resources-0EA5E9?style=flat-square" alt="MCP 14 Tools" />
@@ -15,63 +16,70 @@
 
 ---
 
-**ANDTEC Swarm** is a self-hosted bug bounty operations platform and Model Context Protocol (MCP) bridge built on Node.js 22+, built-in `node:sqlite` (WAL mode), and React + Tailwind CSS. It runs cleanly on localhost alongside Antigravity and keeps scopes, proxy captures, OOB callbacks, recon assets, LLM interactions, and evidence-backed findings in one local workspace without sending engagement data to third-party SaaS dashboards.
+**ANDTEC Swarm** (`v1.1.0-flow`) is a self-hosted bug bounty control plane and Model Context Protocol (MCP) bridge built on Node.js 22+, built-in `node:sqlite` (WAL mode), and React + Tailwind CSS. It runs locally alongside Antigravity and stores scopes, decrypted proxy traffic, OOB callbacks, recon assets, LLM usage logs, and redacted finding receipts in one local SQLite database without sending engagement data to external SaaS platforms.
 
 ---
 
 ## Screenshots
 
 ### Operations Dashboard
-Real-time telemetry for LLM token and cache usage, live HTTP proxy captures, OOB listener state, confirmed findings distribution by severity, and the 9 registered swarm agents.
+Live overview of LLM token and cache usage, decrypted HTTPS proxy activity, local OOB callback hits, confirmed findings by severity, and the 9 built-in swarm agents.
 
 ![ANDTEC Operations Dashboard](docs/screenshots/dashboard.png)
 
-### Swarm Autopilot & OOB Callback Collector
-Autonomous multi-agent swarm loop (`Decomposer -> Planner -> Executor -> Validator`) with token budgets, execution trace logs, local HTTP OOB collector (`127.0.0.1:9789`), and an optional `interactsh-client` toggle.
+### In-Scope HTTPS MITM Proxy & Policy Middleware
+Local HTTP and HTTPS recording proxy (`:9788`) with an opt-in local Root CA (`CA (.pem)` download), automatic header injection, per-workspace rate limiting, `MITM` and `Replay` flags, and deny-wins `403 Blocked` enforcement for out-of-scope hosts.
 
-![ANDTEC Swarm Autopilot and OOB Collector](docs/screenshots/swarm-oob.png)
+![ANDTEC HTTPS MITM Proxy](docs/screenshots/traffic-mitm.png)
 
-### Swarm Agent Chat & Hybrid Tool Execution
-Interactive operator console with per-agent model overrides, searchable model picker across configured providers, scoped tool execution, and markdown responses.
+### Enriched Asset Inventory (OpenAPI, Next.js & GraphQL)
+Paginated asset table with workspace, type, class, and text filters, status codes, CNAMEs, auto-detected technology stacks, and structured imports from OpenAPI specs, Next.js `_buildManifest.js`, and GraphQL operations.
 
-![ANDTEC Swarm Agent Chat](docs/screenshots/agent-chat.png)
+![ANDTEC Asset Inventory](docs/screenshots/assets-inventory.png)
 
 ---
 
-## What We Built
+## Core Capabilities (`v1.1.0-flow`)
 
 ### 1. Local MCP Server for Antigravity (`14 Tools + 2 Resources`)
-Exposes ANDTEC directly to Antigravity over both **Streamable HTTP** (`http://127.0.0.1:9787/mcp`) and **Stdio** (`node --no-warnings=ExperimentalWarning server/mcp.mjs --stdio`):
-- **Workspace & Scope**: `andtec_list_workspaces`, `andtec_get_workspace`, `andtec_check_scope`
-- **Assets**: `andtec_list_assets`, `andtec_import_assets`
-- **Traffic & Replay**: `andtec_query_traffic`, `andtec_replay_request`
-- **OOB Callbacks**: `andtec_create_oob_token`, `andtec_poll_oob_hits`
-- **Tool Runner**: `andtec_run_tool` (enforces deny-wins Scope Guard before spawning security binaries)
-- **Findings & Reporting Gate**: `andtec_list_findings`, `andtec_record_finding`, `andtec_calculate_cvss`, `andtec_run_report_gate`
-- **Resources**: `andtec://overview`, `andtec://workspaces`
+Exposes ANDTEC to Antigravity over **Streamable HTTP** (`http://127.0.0.1:9787/mcp`) and **Stdio** (`node --no-warnings=ExperimentalWarning server/mcp.mjs --stdio`):
+- Workspace and scope tools: `andtec_list_workspaces`, `andtec_get_workspace`, `andtec_check_scope`
+- Asset tools: `andtec_list_assets`, `andtec_import_assets` (supports `text`, `har`, `json`, `openapi`, `nextjs`, `graphql`, and optional `baseUrl`)
+- Traffic and replay tools: `andtec_query_traffic`, `andtec_replay_request`
+- OOB callback tools: `andtec_create_oob_token`, `andtec_poll_oob_hits`
+- Scoped CLI runner: `andtec_run_tool` (enforces deny-wins Scope Guard and passes `NODE_EXTRA_CA_CERTS` / `ANDTEC_CA_CERT`)
+- Findings and report gate tools: `andtec_list_findings`, `andtec_record_finding`, `andtec_calculate_cvss`, `andtec_run_report_gate`
+- Resources: `andtec://overview`, `andtec://workspaces`
 
-When running in `--stdio` mode, `server/mcp.mjs` automatically forwards JSON-RPC requests to the live `127.0.0.1:9787/mcp` daemon so calls stream into the Web UI in real time, and falls back to local SQLite initialization when the daemon is stopped.
+In `--stdio` mode, `server/mcp.mjs` forwards JSON-RPC requests to the live `127.0.0.1:9787/mcp` daemon so calls appear in the Web UI in real time, falling back to local SQLite if the daemon is offline. Tool catalog lookups are cached in memory so `andtec_check_scope` responds in under 10 ms.
 
-### 2. Deny-Wins Scope Guard & Recording Proxy (`127.0.0.1:9788`)
-- Parses target `scope.md` rules (`in_scope`, `out_of_scope`, `forbidden_tools`, `no_automated_scans`).
-- Rejects out-of-scope hosts with HTTP `403` at the local HTTP proxy and blocks banned tools (for example, `nuclei` on programs forbidding automated scanning) before process execution.
-- Captures request/response traffic for inspection and mutated replays, plus automatic WAF/rate-limit burst protection that pauses Autopilot on repeated `429`/`403` blocks.
+### 2. In-Scope HTTPS MITM Proxy & Workspace Middleware (`127.0.0.1:9788`)
+- Generates a local ECDSA P-256 Root CA (`data/ca/andtec-root-ca.cert.pem`) and signs per-host leaf certificates on demand with `ALPNProtocols: ['http/1.1']` and LRU caching. Downloadable via `GET /api/proxy/ca.pem` or `/api/proxy/ca.crt`.
+- Decrypts HTTPS traffic only for in-scope (and loopback) hosts when MITM is enabled; out-of-scope hosts are rejected with HTTP `403` under strict scope or left as transparent TCP tunnels when strict scope is off.
+- Decodes `gzip`, `br`, and `deflate` response bodies for storage in `traffic_logs` while streaming raw upstream bytes untouched to clients.
+- Injects per-workspace custom headers (such as program research identification headers) and throttles requests with a smooth leaky-bucket rate limiter (`max_rps`), auto-parsed from `scope.md` or editable via `PATCH /api/workspaces/:slug` and the Workspace Inspect modal.
+- Automatically enriches asset `status_code`, technology headers (`Cloudflare`, `CloudFront`, `AWS API Gateway`, `Next.js`, `Nginx`, etc.), and HTTP method tags from captured responses, and triggers WAF pause alerts on repeated `403`/`429` bursts.
 
-### 3. OOB Callback Collector (`127.0.0.1:9789`)
-- Generates tracked tokens (`http://127.0.0.1:9789/t/<token>`) for local SSRF, webhook, and callback verification with live SSE updates.
-- Supports spawning an optional `interactsh-client` process from the UI when public DNS/HTTP OOB callbacks are required.
+### 3. Deny-Wins Scope Guard & Active Workspace Sync
+- Parses `scope.md` rules including plain or bold `Forbidden tools:` lines, `No automated scans: true`, required research headers, and `max_rps` limits.
+- Preserves URL path prefixes (`https://github.com/org` stays scoped to `github.com/org` rather than widening to all of `github.com`) and distinguishes exact apex exclusions from wildcard rules so passive tools (`subfinder`, `amass`, `gau`, `dnsx`) can enumerate `*.domain.com` while active HTTP probes to the excluded apex remain blocked.
+- Supports fast single-workspace sync (`POST /api/workspaces/:slug/sync`), mtime-based incremental rescanning, recursive recon file counting, and a debounced `fs.watch` listener on the active target directory.
 
-### 4. Bulk Asset Importer & Workspace Sync
-- Ingests and deduplicates subdomains, endpoints, `subfinder`/`httpx`/`gau` text streams (stripping ANSI codes and `[status]` tags), browser HAR exports, and JSON/JSONL outputs into SQLite (`INSERT OR IGNORE`).
-- Synchronizes target workspaces from an external parent workflow root (`<WORKFLOW_ROOT>/targets/`, configurable via `ANDTEC_WORKFLOW_ROOT`).
+### 4. Bulk & Specialized Asset Importers
+- Parses and deduplicates plain text (`subfinder`, `httpx`, `gau` with ANSI stripping), HAR archives, JSON/JSONL (`httpx -json` tech and CNAME extraction), OpenAPI 3.x / Swagger 2.0 specs (HTTP methods, parameter names, and auth schemes), Next.js `_buildManifest.js` route manifests (regex-only, no `eval`), and GraphQL operations (introspection JSON, SDL, and compiled Apollo AST chunks).
+- Provides paginated filtering on `GET /api/assets` (`workspace`, `type`, `classification`, `status`, `q`, `limit`, `offset`, `total`) and inline updates via `PATCH /api/assets/:id`.
 
-### 5. Findings Workbench, Evidence Binding & Markdown Export
-- Full Finding Detail Drawer for severity, CVSS 3.1 vector calculation, state transitions, PoC command tracking, and evidence receipt binding (linking Traffic IDs, OOB tokens, or artifacts).
-- Exports submission-ready Markdown reports back to `<WORKFLOW_ROOT>/targets/<slug>/findings/ANDTEC-*.md` and integrates with external workspace validation and report gate scripts (`project_check.py`, `report_gate.py`).
+### 5. OOB Callback Collector (`127.0.0.1:9789`)
+- Generates unique local callback URLs (`http://127.0.0.1:9789/t/<token>`) with real-time SSE hit streaming.
+- Supports starting an optional `interactsh-client` session from the UI when externally reachable DNS or HTTP callbacks are needed.
 
-### 6. Multi-Provider LLM Gateway & Hybrid Autopilot
-- Connects to OpenAI-compatible gateways, local `9router` (`http://127.0.0.1:20128/v1`), Anthropic, Gemini, Ollama, or ACP bridges with API keys stored locally in SQLite and masked (`****1234`) in every API response and UI view.
-- Supports dynamic model discovery, searchable model selection, and both native OpenAI `tool_calls` and fenced `andtec_tool` fallback blocks.
+### 6. Findings Workbench, Auto-Redaction & Markdown Export
+- Manages candidate and confirmed findings with CVSS 3.1/4.0 vector scoring (`cvss_calc.py`), evidence receipt binding, and pre-submit report gate checks (`report_gate.py`, `project_check.py`).
+- Automatically redacts `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key`, `X-Workos-Authorization`, JWTs, secret query parameters, and JSON token fields (`server/redact.mjs`) when binding traffic receipts or exporting reports to `<WORKFLOW_ROOT>/targets/<slug>/findings/ANDTEC-*.md`.
+
+### 7. Multi-Provider LLM Gateway & Hybrid Autopilot
+- Connects to OpenAI-compatible gateways, local `9router`, Anthropic, Gemini, Ollama, or ACP bridges with API keys masked (`****1234`) at the server boundary.
+- Supports dynamic model discovery, per-agent model overrides, native `tool_calls`, and fenced `andtec_tool` fallback execution.
 
 ---
 
@@ -82,21 +90,24 @@ When running in `--stdio` mode, `server/mcp.mjs` automatically forwards JSON-RPC
        |                  ^
        | MCP (HTTP/Stdio) | UI + REST + SSE (http://127.0.0.1:9787)
        v                  |
-+-------------------------------------------------------------------+
-|  ANDTEC Swarm Node 22 Server (server/index.mjs)                   |
-|                                                                   |
-|  - /mcp JSON-RPC 2.0 (14 tools, 2 resources)                      |
-|  - Deny-Wins Scope Guard (server/scope.mjs)                       |
-|  - LLM Gateway & Autopilot Loop (server/llm.mjs, autopilot.mjs)   |
-|  - Recording Proxy Listener -> 127.0.0.1:9788 (server/proxy.mjs)  |
-|  - Local OOB Listener + interactsh -> 127.0.0.1:9789 (oob.mjs)    |
-|  - Built-in SQLite WAL Store -> data/andtec.db (gitignored)       |
-+-------------------------------------------------------------------+
++----------------------------------------------------------------------+
+|  ANDTEC Swarm Node 22 Server (server/index.mjs)                      |
+|                                                                      |
+|  - /mcp JSON-RPC 2.0 (14 tools, 2 resources)                         |
+|  - Deny-Wins Scope Guard & Path Rules (server/scope.mjs)             |
+|  - Local Root CA & Leaf Signer (server/ca.mjs -> data/ca/)           |
+|  - In-Scope HTTPS MITM Proxy + Rate Limiter -> :9788 (proxy.mjs)     |
+|  - Specialized Asset Importers (server/assets.mjs)                   |
+|  - Evidence Auto-Redaction (server/redact.mjs, findings.mjs)         |
+|  - Local OOB Listener + interactsh -> :9789 (server/oob.mjs)         |
+|  - LLM Gateway & Autopilot Loop (server/llm.mjs, autopilot.mjs)      |
+|  - Built-in SQLite WAL Store -> data/andtec.db (gitignored)          |
++----------------------------------------------------------------------+
        |
        | Reads/writes ONLY inside external parent workflow root
        v
   <WORKFLOW_ROOT>/ (outside this Git repository)
-  ├── targets/<program>/   (scopes, PoCs, findings, reports)
+  ├── targets/<program>/   (scopes, recon, PoCs, findings, reports)
   ├── bugbounty/           (hunt-registry.jsonl, gate scripts)
   └── .mcp.json            (credential-bearing workspace MCP configs)
 ```
@@ -106,8 +117,9 @@ When running in `--stdio` mode, `server/mcp.mjs` automatically forwards JSON-RPC
 ## Quick Start
 
 ### Prerequisites
-- Node.js `>= 22.0.0` (`node:sqlite` built-in)
-- Python 3 (optional, for workspace `project_check.py` / `cvss_calc.py` / `report_gate.py` integration scripts)
+- Node.js `>= 22.0.0` (built-in `node:sqlite`)
+- OpenSSL CLI (for local Root CA and per-host MITM leaf certificate generation)
+- Python 3 (optional, for `project_check.py`, `cvss_calc.py`, and `report_gate.py`)
 
 ### Install & Build UI
 
@@ -123,7 +135,7 @@ npm run build:web
 npm start
 ```
 
-Open `http://127.0.0.1:9787/` in your browser.
+Open `http://127.0.0.1:9787/` in your browser. To capture decrypted HTTPS traffic for in-scope targets through `http://127.0.0.1:9788`, download the local Root CA from the **Traffic** page (`CA (.pem)`) or pass `--cacert data/ca/andtec-root-ca.cert.pem` to `curl`.
 
 ### Environment Variables (Optional)
 
@@ -131,13 +143,14 @@ Open `http://127.0.0.1:9787/` in your browser.
 | :--- | :--- | :--- |
 | `ANDTEC_HOST` | `127.0.0.1` | Bind host (`0.0.0.0` requires `--allow-lan` and `ANDTEC_AUTH_TOKEN`) |
 | `ANDTEC_PORT` | `9787` | Web UI, REST API, SSE, and `/mcp` port |
-| `ANDTEC_PROXY_PORT` | `9788` | Scope-enforced HTTP recording proxy port |
+| `ANDTEC_PROXY_PORT` | `9788` | Scope-enforced HTTP/HTTPS MITM proxy port |
 | `ANDTEC_OOB_PORT` | `9789` | Local OOB HTTP collector port |
 | `ANDTEC_DB_PATH` | `data/andtec.db` | SQLite database file path |
+| `ANDTEC_CA_DIR` | `data/ca` | Local Root CA key and certificate directory |
 | `ANDTEC_WORKFLOW_ROOT` | Parent directory `..` | Root folder holding `targets/` and `bugbounty/` |
-| `ANDTEC_AUTH_TOKEN` | Unset on loopback | Required bearer token when exposing beyond loopback |
+| `ANDTEC_AUTH_TOKEN` | Unset on loopback | Required bearer token when binding beyond loopback |
 
-### Run Automatically in the Background (`systemd --user`)
+### Run in the Background (`systemd --user`)
 
 Copy [andtec-flow.service.example](andtec-flow.service.example) to `~/.config/systemd/user/andtec-flow.service`, replace `/path/to/workflow` and `<USER>` with your paths, then enable and start it:
 
@@ -154,7 +167,7 @@ npm run bg:logs
 
 ### Connect to Antigravity (`mcp_config.json`)
 
-Add `andtec` to your Antigravity `~/.gemini/config/mcp_config.json` (Stdio bridge):
+Add `andtec` to `~/.gemini/config/mcp_config.json` (Stdio bridge):
 
 ```json
 {
@@ -171,7 +184,7 @@ Add `andtec` to your Antigravity `~/.gemini/config/mcp_config.json` (Stdio bridg
 }
 ```
 
-Or connect via Streamable HTTP while the daemon is active:
+Or connect over Streamable HTTP while the daemon is running:
 
 ```json
 {
@@ -184,10 +197,11 @@ Or connect via Streamable HTTP while the daemon is active:
 ```
 
 ### Run Test Suites
-Every automated suite spawns on isolated ports (`19787-19789`) and disposable `/tmp/andtec-*.db` files:
+All test suites run on isolated ports (`19787-19789`), disposable `/tmp/andtec-*.db` databases, and temporary `/tmp/andtec-ca-*` certificate folders without touching your live instance:
 
 ```bash
 npm run test:smoke
+npm run test:phase4
 node --no-warnings=ExperimentalWarning server/llm-test.mjs
 node --no-warnings=ExperimentalWarning server/phase2-tools-test.mjs
 node --no-warnings=ExperimentalWarning server/phase3-mcp-test.mjs
@@ -197,10 +211,11 @@ node --no-warnings=ExperimentalWarning server/phase3-mcp-test.mjs
 
 ## Security & Privacy Design
 
-1. **Loopback by Default**: All three servers bind strictly to `127.0.0.1` unless both `--allow-lan` and `ANDTEC_AUTH_TOKEN` are provided.
-2. **No Shell Execution**: CLI tools execute via `child_process.spawn(..., { shell: false })`.
-3. **Secret Masking**: API keys saved in SQLite and credentials parsed from external `.mcp.json` files are masked before any API response reaches the UI or MCP clients.
-4. **Git Isolation**: [`.gitignore`](.gitignore) excludes `data/`, `logs/`, `*.db*`, `*.sqlite*`, `.env*`, `.mcp.json`, `mcp_config.json`, `andtec-flow.service`, `targets/`, and `reports/` so credentials, captured HTTP traffic, and private vulnerability reports never leave your local machine.
+1. Loopback by default: all three listeners bind to `127.0.0.1` unless both `--allow-lan` and `ANDTEC_AUTH_TOKEN` are set.
+2. In-scope MITM boundary: TLS interception applies only to hosts matching the active workspace allowlist (or loopback), and upstream remote TLS certificates are verified strictly (`rejectUnauthorized: true`).
+3. No shell interpolation: CLI binaries and OpenSSL commands execute with `shell: false` argument arrays, and Next.js manifest parsing uses regex extraction without `eval`.
+4. Secret masking and receipt redaction: provider API keys and `.mcp.json` headers are masked at the API boundary, and bound finding evidence strips cookies, bearer tokens, JWTs, and API keys before storage and Markdown export.
+5. Git isolation: [`.gitignore`](.gitignore) excludes `data/` (including `data/ca/` private keys and `andtec.db`), `logs/`, `*.db*`, `.env*`, `.mcp.json`, `mcp_config.json`, `andtec-flow.service`, `targets/`, and `reports/`.
 
 ---
 

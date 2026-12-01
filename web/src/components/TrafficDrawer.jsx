@@ -18,6 +18,7 @@ export function TrafficDrawer({
   const [replaying, setReplaying] = useState(false);
   const [binding, setBinding] = useState(false);
   const [findingTitle, setFindingTitle] = useState('');
+  const [autoRedact, setAutoRedact] = useState(true);
   const [feedback, setFeedback] = useState('');
 
   useEffect(() => {
@@ -78,7 +79,7 @@ export function TrafficDrawer({
           summary: `Captured via proxy (${detail?.method} ${detail?.url} -> ${detail?.status_code})`,
           evidence_kind: 'traffic',
           evidence_ref: detail?.id,
-          evidence_excerpt: (detail?.res_body || '').slice(0, 300),
+          redact: autoRedact,
         },
       });
       setFeedback(`Bound to candidate finding ${res.finding.id}`);
@@ -230,6 +231,15 @@ export function TrafficDrawer({
                 onChange={(e) => setFindingTitle(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-100"
               />
+              <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoRedact}
+                  onChange={(e) => setAutoRedact(e.target.checked)}
+                  className="rounded border-slate-700 bg-slate-950"
+                />
+                <span>Auto-redact Cookie, Authorization, JWT, and API keys in bound receipt</span>
+              </label>
               <button
                 type="button"
                 disabled={binding}

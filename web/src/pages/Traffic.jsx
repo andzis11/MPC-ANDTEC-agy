@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
+import { AlertTriangle, Download, Lock, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { api, formatBytes, formatTime } from '../api/client.js';
 
 export function Traffic({ activeWorkspace, proxyStatus, onOpenTraffic, onRefresh }) {
@@ -49,6 +49,13 @@ export function Traffic({ activeWorkspace, proxyStatus, onOpenTraffic, onRefresh
     onRefresh?.();
   };
 
+  const handleToggleMitm = async () => {
+    const next = !proxyStatus?.mitmEnabled;
+    await api('/api/proxy/config', { method: 'POST', body: { mitmEnabled: next } });
+    setNotice(next ? 'In-scope HTTPS MITM interception enabled.' : 'HTTPS MITM disabled (transparent tunnel passthrough).');
+    onRefresh?.();
+  };
+
   return (
     <div className="space-y-4">
       {proxyStatus?.pausedHosts?.length > 0 && (
@@ -73,13 +80,45 @@ export function Traffic({ activeWorkspace, proxyStatus, onOpenTraffic, onRefresh
       <div className="andtec-card p-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-sm font-semibold text-white">Recording HTTP Proxy (:9788)</h2>
-            <p className="text-xs text-slate-400">
-              HTTP capture + HTTPS CONNECT metadata · Scope Guard:{' '}
-              <span className="font-mono text-sky-300">{proxyStatus?.activeWorkspaceSlug || 'loopback/strict'}</span>
+            <h2 className="text-sm font-semibold text-white">Recording HTTP / HTTPS MITM Proxy (:{proxyStatus?.port || 9788})</h2>
+            <p className="text-xs text-slate-400 flex flex-wrap items-center gap-2">
+              <span>
+                Scope Guard:{' '}
+                <span className="font-mono text-sky-300">{proxyStatus?.activeWorkspaceSlug || 'loopback/strict'}</span>
+              </span>
+              {proxyStatus?.activeMaxRps > 0 && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">
+                  Rate Limit: {proxyStatus.activeMaxRps} req/s
+                </span>
+              )}
+              {proxyStatus?.activeCustomHeadersCount > 0 && (
+                <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                  Auto-Headers: {proxyStatus.activeCustomHeadersCount}
+                </span>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleToggleMitm}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
+                proxyStatus?.mitmEnabled
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200 hover:bg-emerald-500/25'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500'
+              }`}
+            >
+              <Lock className="h-3.5 w-3.5" />
+              MITM In-Scope: {proxyStatus?.mitmEnabled ? 'ON' : 'OFF'}
+            </button>
+            <a
+              href="/api/proxy/ca.pem"
+              download="andtec-root-ca.pem"
+              title={proxyStatus?.caFingerprint ? `Root CA SHA-256: ${proxyStatus.caFingerprint}` : 'Download Local Root CA'}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs text-slate-200 hover:border-sky-500"
+            >
+              <Download className="h-3.5 w-3.5 text-sky-400" /> CA (.pem)
+            </a>
             <button
               type="button"
               onClick={handleExtract}
@@ -167,7 +206,7 @@ export function Traffic({ activeWorkspace, proxyStatus, onOpenTraffic, onRefresh
               ) : rows.length === 0 ? (
                 <tr>
                   <td colSpan={8} className="py-6 text-center text-slate-500">
-                    No traffic captured yet. Example: curl --proxy http://127.0.0.1:9788 http://127.0.0.1:9789/t/test
+                    No traffic captured yet. Example: curl --cacert data/ca/andtec-root-ca.cert.pem --proxy http://127.0.0.1:9788 https://app.target.test/
                   </td>
                 </tr>
               ) : (
@@ -186,6 +225,12 @@ export function Traffic({ activeWorkspace, proxyStatus, onOpenTraffic, onRefresh
                     </td>
                     <td className="py-2 pr-3 text-slate-400">{formatBytes(r.res_bytes)}</td>
                     <td className="py-2 pr-3 space-x-1">
+                      {r.mitm_flag === 1 && (
+                        <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] text-emerald-300">MITM</span>
+                      )}
+                      {r.method === 'CONNECT' && r.in_scope_flag === 1 && (
+                        <span className="rounded bg-slate-700/60 px-1.5 py-0.5 text-[10px] text-slate-300">Tunnel</span>
+                      )}
                       {r.paused_flag === 1 && (
                         <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] text-amber-300">Paused</span>
                       )}

@@ -425,12 +425,14 @@ async function run() {
 
     // 6. Optional Interactsh graceful handling
     const oobStatus = await (await fetch(`${base}/api/oob/status`)).json();
-    assert.equal(oobStatus.interactshAvailable, false);
-    const interactStart = await fetch(`${base}/api/oob/interactsh/start`, { method: 'POST' });
-    assert.equal(interactStart.status, 400);
-    const interactJson = await interactStart.json();
-    assert.ok(String(interactJson.error || '').toLowerCase().includes('interactsh'));
-    console.log('[PASS] 6. Interactsh optional status + graceful 400 error OK');
+    assert.equal(typeof oobStatus.interactshAvailable, 'boolean');
+    if (!oobStatus.interactshAvailable) {
+      const interactStart = await fetch(`${base}/api/oob/interactsh/start`, { method: 'POST' });
+      assert.equal(interactStart.status, 400);
+      const interactJson = await interactStart.json();
+      assert.ok(String(interactJson.error || '').toLowerCase().includes('interactsh'));
+    }
+    console.log(`[PASS] 6. Interactsh optional status (available=${oobStatus.interactshAvailable}) OK`);
   } finally {
     await stopAll();
     if (fs.existsSync(tempTargetDir)) {

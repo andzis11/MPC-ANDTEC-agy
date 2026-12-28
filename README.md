@@ -6,7 +6,7 @@
 
   <p>
     <img src="https://img.shields.io/badge/by-andzis-7C5CFF?style=flat-square" alt="by andzis" />
-    <img src="https://img.shields.io/badge/Version-v1.1.0--flow-0EA5E9?style=flat-square" alt="Version v1.1.0-flow" />
+    <img src="https://img.shields.io/badge/Version-v1.2.0--flow-0EA5E9?style=flat-square" alt="Version v1.2.0-flow" />
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?style=flat-square&logo=node.js&logoColor=white" alt="Node.js >= 22" />
     <img src="https://img.shields.io/badge/SQLite-WAL_Built--in-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite WAL" />
     <img src="https://img.shields.io/badge/MCP-14_Tools_%2B_2_Resources-0EA5E9?style=flat-square" alt="MCP 14 Tools" />
@@ -16,7 +16,7 @@
 
 ---
 
-**ANDTEC Swarm** (`v1.1.0-flow`) is a self-hosted bug bounty control plane and Model Context Protocol (MCP) bridge built on Node.js 22+, built-in `node:sqlite` (WAL mode), and React + Tailwind CSS. It runs locally alongside Antigravity and stores scopes, decrypted proxy traffic, OOB callbacks, recon assets, LLM usage logs, and redacted finding receipts in one local SQLite database without sending engagement data to external SaaS platforms.
+**ANDTEC Swarm** (`v1.2.0-flow`) is a self-hosted bug bounty control plane and Model Context Protocol (MCP) bridge built on Node.js 22+, built-in `node:sqlite` (WAL mode), and React + Tailwind CSS. It runs locally alongside Antigravity and stores scopes, decrypted proxy traffic, OOB callbacks, recon assets, LLM usage logs, and redacted finding receipts in one local SQLite database without sending engagement data to external SaaS platforms.
 
 ---
 
@@ -39,7 +39,14 @@ Paginated asset table with workspace, type, class, and text filters, status code
 
 ---
 
-## Core Capabilities (`v1.1.0-flow`)
+## Core Capabilities (`v1.2.0-flow`)
+
+### Changes in `v1.2.0-flow`
+- Blocks browser drive-by CSRF/RCE and DNS rebinding against loopback (`127.0.0.1:9787`) endpoints (`/api/*` and `/mcp`) by enforcing loopback `Host` headers, rejecting `Sec-Fetch-Site: cross-site` and untrusted or `null` `Origin` headers, and requiring `Content-Type: application/json` on non-empty request bodies.
+- Enforces active WAF circuit-breaker pausing on `:9788`: outbound HTTP, HTTPS `CONNECT`, and replay requests to hosts paused after `403`/`429` bursts now stop locally with `HTTP 429` until resumed via `POST /api/proxy/resume` or the Proxy UI.
+- Validates `--flag=value` target arguments and target list files (`-l`, `-list`, `-dL`, `-iL`) inside the workspace boundary, closing `127.0.0.1` fallback bypasses of `no_automated_scans` and deny-wins rules.
+- Registers `intake_gate` (`intake-gate.py`) and `check_dupes` (`check_dupes.py --kill-map`) in the scoped runner catalog alongside `dupe_check`, `project_check`, `cvss_calc`, and `report_gate`.
+- Wraps `syncAllWorkspaces` in a single atomic SQLite WAL transaction, serializes stdio MCP fallback without boot write storms, recovers fallback scopes from `ATTACKER-LEDGER.md`, prunes orphan workspace rows, and fixes 11-state finding classification (`NOT_REPRODUCED`, `REPRODUCED_NOT_REPORTABLE`, and negated duplicate or false-positive checklists).
 
 ### 1. Local MCP Server for Antigravity (`14 Tools + 2 Resources`)
 Exposes ANDTEC to Antigravity over **Streamable HTTP** (`http://127.0.0.1:9787/mcp`) and **Stdio** (`node --no-warnings=ExperimentalWarning server/mcp.mjs --stdio`):

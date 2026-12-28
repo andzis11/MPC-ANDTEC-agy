@@ -264,8 +264,33 @@ export async function handleMcpJsonRpc(rpc) {
   }
 }
 
+async function forwardToDaemon(httpEndpoint, msg) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const res = await fetch(httpEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(msg),
+        signal: AbortSignal.timeout(60000),
+      });
+      let response = null;
+      if (res.status !== 202) {
+        const txt = await res.text();
+        if (txt) response = JSON.parse(txt);
+      }
+      return { forwarded: true, response };
+    } catch {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+      }
+    }
+  }
+  return { forwarded: false, response: null };
+}
+
 async function runStdioServer() {
   let localInitialized = false;
+  let serialQueue = Promise.resolve();
   const httpEndpoint = `http://${HOST}:${PORT}/mcp`;
 
   const rl = readline.createInterface({
@@ -273,7 +298,7 @@ async function runStdioServer() {
     crlfDelay: Infinity,
   });
 
-  rl.on('line', async (rawLine) => {
+  const processLine = async (rawLine) => {
     const line = rawLine.trim();
     if (!line) return;
     let msg;
@@ -287,28 +312,16 @@ async function runStdioServer() {
     }
 
     // Prefer live HTTP server so Web UI SSE receives real-time MCP events
-    let response = null;
-    let forwarded = false;
-    try {
-      const res = await fetch(httpEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(msg),
-        signal: AbortSignal.timeout(60000),
-      });
-      forwarded = true;
-      if (res.status !== 202) {
-        const txt = await res.text();
-        if (txt) response = JSON.parse(txt);
-      }
-    } catch {
-      forwarded = false;
-    }
+    let { forwarded, response } = await forwardToDaemon(httpEndpoint, msg);
 
     if (!forwarded) {
       if (!localInitialized) {
         initDb();
-        syncAllWorkspaces();
+        // Avoid triggering a heavy NTFS write-lock storm if workspaces are already synced
+        const wsCount = Number(dbGet('SELECT COUNT(*) AS count FROM workspaces')?.count || 0);
+        if (wsCount === 0) {
+          syncAllWorkspaces();
+        }
         localInitialized = true;
       }
       response = await handleMcpJsonRpc(msg);
@@ -317,6 +330,14 @@ async function runStdioServer() {
     if (response) {
       process.stdout.write(`${JSON.stringify(response)}\n`);
     }
+  };
+
+  rl.on('line', (rawLine) => {
+    serialQueue = serialQueue.then(() => processLine(rawLine)).catch((err) => {
+      process.stdout.write(
+        `${JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32603, message: err.message } })}\n`,
+      );
+    });
   });
 }
 

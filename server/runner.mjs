@@ -39,12 +39,20 @@ const TOOL_SPECS = [
   { name: 'semgrep', category: 'secret_scan', network: false, hint: '--config auto targets/example-reference', description: 'Static analysis SAST rules engine' },
   { name: 'curl', category: 'http_probe', network: true, hint: '-i http://127.0.0.1:9789/t/test', description: 'Targeted HTTP request probe' },
   {
+    name: 'intake_gate',
+    category: 'workflow_gate',
+    network: false,
+    pythonScript: path.join(BUGBOUNTY_ROOT, 'bin', 'intake-gate.py'),
+    hint: 'example-reference --offline',
+    description: '5-source pre-execution anti-dupe intake gate (reports, targets, hunt-registry, ANDTEC, GitHub 30d saturation)',
+  },
+  {
     name: 'project_check',
     category: 'workflow_gate',
     network: false,
     pythonScript: path.join(BUGBOUNTY_ROOT, 'tools', 'project_check.py'),
     hint: 'targets/example-reference',
-    description: 'Validate canonical target directory & ledger format',
+    description: 'Validate canonical target directory, ledger format, and pre-hunt dedup gate',
   },
   {
     name: 'dupe_check',
@@ -52,7 +60,15 @@ const TOOL_SPECS = [
     network: false,
     pythonScript: path.join(BUGBOUNTY_ROOT, 'bin', 'dupe-check.py'),
     hint: 'example-reference "idor"',
-    description: 'Pre-hunt duplicate recon across GitHub & hacktivity',
+    description: 'Pre-hunt duplicate recon across ANDTEC, GitHub, NVD & live hacktivity',
+  },
+  {
+    name: 'check_dupes',
+    category: 'workflow_gate',
+    network: false,
+    pythonScript: path.join(WORKFLOW_ROOT, '.omp', 'skills', 'pre-submit-dedup', 'scripts', 'check_dupes.py'),
+    hint: '--target-name example-reference --kill-map',
+    description: 'Pre-hunt repo kill-map (--kill-map) and 5-layer pre-submit root-cause dedup scanner',
   },
   {
     name: 'cvss_calc',
@@ -113,13 +129,79 @@ export function getToolCatalog(forceRefresh = false) {
   return catalogCache;
 }
 
-function extractTargetArgs(args) {
+const TARGET_FLAGS = new Set(['-u', '--url', '-d', '--domain', '-host', '--host', '-target', '--target']);
+const LIST_FLAGS = new Set(['-l', '-list', '--list', '-dl', '-il']);
+const MAX_LIST_FILE_BYTES = 4 * 1024 * 1024;
+
+function resolveScopedListFile(rawFile, workspaceSlug = null) {
+  const candidates = [];
+  if (workspaceSlug && !path.isAbsolute(rawFile)) {
+    candidates.push(path.resolve(TARGETS_ROOT, workspaceSlug, rawFile));
+  }
+  candidates.push(path.resolve(WORKFLOW_ROOT, rawFile));
+  const wfRootResolved = path.resolve(WORKFLOW_ROOT);
+
+  for (const cand of candidates) {
+    const insideWorkflow = cand === wfRootResolved || cand.startsWith(wfRootResolved + path.sep);
+    if (!insideWorkflow) continue;
+    try {
+      const st = fs.statSync(cand);
+      if (st.isFile() && st.size <= MAX_LIST_FILE_BYTES) {
+        return cand;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+export function extractTargetArgs(args, workspaceSlug = null) {
   const targets = [];
-  const targetFlags = new Set(['-u', '--url', '-d', '--domain', '-host', '--host', '-target']);
+  const invalidListFiles = [];
+
+  const addListFileTargets = (rawFile) => {
+    const resolved = resolveScopedListFile(String(rawFile || '').trim(), workspaceSlug);
+    if (!resolved) {
+      invalidListFiles.push(String(rawFile || ''));
+      return;
+    }
+    const content = fs.readFileSync(resolved, 'utf8');
+    let count = 0;
+    for (const rawLine of content.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      targets.push(line);
+      count += 1;
+    }
+    if (count === 0) {
+      invalidListFiles.push(`${rawFile} (empty target list)`);
+    }
+  };
+
   for (let i = 0; i < args.length; i += 1) {
     const token = String(args[i]);
-    if (targetFlags.has(token) && args[i + 1]) {
+    const eqIdx = token.indexOf('=');
+    if (eqIdx > 0 && token.startsWith('-')) {
+      const flagPart = token.slice(0, eqIdx);
+      const valPart = token.slice(eqIdx + 1).trim();
+      if (TARGET_FLAGS.has(flagPart) || TARGET_FLAGS.has(flagPart.toLowerCase())) {
+        if (valPart) targets.push(valPart);
+        continue;
+      }
+      if (LIST_FLAGS.has(flagPart) || LIST_FLAGS.has(flagPart.toLowerCase())) {
+        addListFileTargets(valPart);
+        continue;
+      }
+    }
+
+    if ((TARGET_FLAGS.has(token) || TARGET_FLAGS.has(token.toLowerCase())) && args[i + 1]) {
       targets.push(String(args[i + 1]));
+      i += 1;
+      continue;
+    }
+    if ((LIST_FLAGS.has(token) || LIST_FLAGS.has(token.toLowerCase())) && args[i + 1]) {
+      addListFileTargets(String(args[i + 1]));
       i += 1;
       continue;
     }
@@ -127,13 +209,17 @@ function extractTargetArgs(args) {
       targets.push(token);
       continue;
     }
+    if (!token.startsWith('-') && /^(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/.*)?$/i.test(token)) {
+      targets.push(token);
+      continue;
+    }
     if (!token.startsWith('-') && /^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/.*)?$/i.test(token)) {
-      if (!/\.(txt|json|md|py|mjs|yaml|yml|log|csv)$/i.test(token)) {
+      if (!/\.(txt|json|jsonl|md|py|mjs|yaml|yml|log|csv|sh|sol)$/i.test(token)) {
         targets.push(token);
       }
     }
   }
-  return targets;
+  return { targets, invalidListFiles };
 }
 
 function appendExecutionLedger(workspaceSlug, { phase = 'HUNT', toolName, args, status, artifactRel }) {
@@ -198,9 +284,8 @@ export function runTool({
   const now = new Date().toISOString();
 
   // Always check tool policy & target scope before spawning
-  const targets = extractTargetArgs(cleanArgs);
-  const policyCheck = checkScope(wsRow, targets[0] || '127.0.0.1', toolName);
-  if (!policyCheck.allowed) {
+  const { targets, invalidListFiles } = extractTargetArgs(cleanArgs, workspaceSlug);
+  const recordBlockedRun = (reason) => {
     dbRun(
       `INSERT INTO tool_runs (id, workspace_slug, task_id, agent_id, tool_name, args_json, status, exit_code, stdout_path, error_message, started_at, ended_at)
        VALUES (?, ?, ?, ?, ?, ?, 'blocked', 403, '', ?, ?, ?)`,
@@ -210,38 +295,38 @@ export function runTool({
       agentId,
       toolName,
       JSON.stringify(cleanArgs),
-      policyCheck.reason,
+      reason,
       now,
       now,
     );
     broadcast('tool_status', dbGet('SELECT * FROM tool_runs WHERE id = ?', runId));
-    const err = new Error(policyCheck.reason);
+    const err = new Error(reason);
     err.statusCode = 403;
     throw err;
+  };
+
+  if (invalidListFiles.length > 0) {
+    recordBlockedRun(
+      `Scope Guard blocked unreadable, empty, or out-of-workspace target list file(s): ${invalidListFiles.join(', ')}`,
+    );
   }
 
   if (spec.network) {
+    if (targets.length === 0) {
+      recordBlockedRun(
+        `Network tool "${toolName}" requires an explicit target host/URL or readable target list file (-l/-dL) for Scope Guard validation.`,
+      );
+    }
     for (const target of targets) {
       const check = checkScope(wsRow, target, toolName);
       if (!check.allowed) {
-        dbRun(
-          `INSERT INTO tool_runs (id, workspace_slug, task_id, agent_id, tool_name, args_json, status, exit_code, stdout_path, error_message, started_at, ended_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'blocked', 403, '', ?, ?, ?)`,
-          runId,
-          workspaceSlug,
-          taskId,
-          agentId,
-          toolName,
-          JSON.stringify(cleanArgs),
-          check.reason,
-          now,
-          now,
-        );
-        broadcast('tool_status', dbGet('SELECT * FROM tool_runs WHERE id = ?', runId));
-        const err = new Error(check.reason);
-        err.statusCode = 403;
-        throw err;
+        recordBlockedRun(check.reason);
       }
+    }
+  } else {
+    const policyCheck = checkScope(wsRow, '127.0.0.1', toolName);
+    if (!policyCheck.allowed) {
+      recordBlockedRun(policyCheck.reason);
     }
   }
 

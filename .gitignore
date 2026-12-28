@@ -9,8 +9,6 @@ logs/
 *.log
 
 # Local credentials, environment overrides, and host-specific service files
-.env
-.env.*
 !.env.example
 .mcp.json
 mcp_config.json
@@ -29,3 +27,4 @@ web/dist/
 # OS & editor junk
 .DS_Store
 Thumbs.db
+config.bat

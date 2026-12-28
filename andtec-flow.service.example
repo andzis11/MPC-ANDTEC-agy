@@ -1,6 +1,7 @@
 [Unit]
 Description=ANDTEC Swarm - Local Bug-Bounty Control Plane (UI/API/MCP + Proxy + OOB)
 After=network.target
+RequiresMountsFor=/path/to/workflow
 StartLimitIntervalSec=0
 
 [Service]

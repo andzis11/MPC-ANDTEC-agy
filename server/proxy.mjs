@@ -263,33 +263,36 @@ function autoEnrichAssetFromTraffic({
   }
 }
 
-function recordWafCheck(host, statusCode) {
+function recordWafCheck(host, statusCode, allowLoopbackPause = false) {
   if (statusCode !== 403 && statusCode !== 429) return false;
+  const cleanHost = String(host || '').toLowerCase();
+  if (!cleanHost) return false;
+  if (isLoopbackHost(cleanHost) && !allowLoopbackPause) return false;
   const now = Date.now();
-  const list = (wafWindows.get(host) || []).filter((ts) => now - ts <= WAF_WINDOW_MS);
+  const list = (wafWindows.get(cleanHost) || []).filter((ts) => now - ts <= WAF_WINDOW_MS);
   list.push(now);
-  wafWindows.set(host, list);
+  wafWindows.set(cleanHost, list);
   if (list.length >= WAF_THRESHOLD) {
-    pausedHosts.add(host);
+    pausedHosts.add(cleanHost);
     broadcast('alert', {
       type: 'waf_burst',
-      host,
+      host: cleanHost,
       statusCode,
       count: list.length,
-      message: `WAF/rate-limit burst (${list.length}x ${statusCode}) detected on ${host}; marked Paused.`,
+      message: `WAF/rate-limit burst (${list.length}x ${statusCode}) detected on ${cleanHost}; marked Paused.`,
       ts: new Date(now).toISOString(),
     });
     broadcast('proxy_state', getProxyStatus());
     if (typeof onWafBurstHook === 'function') {
       try {
-        onWafBurstHook(host, statusCode);
+        onWafBurstHook(cleanHost, statusCode);
       } catch {
         // ignore hook failure
       }
     }
     return true;
   }
-  return pausedHosts.has(host);
+  return pausedHosts.has(cleanHost);
 }
 
 function getActiveWorkspaceRow(overrideSlug = null) {
@@ -417,6 +420,7 @@ function forwardProxyHttp(req, res, { isMitm = false, connectMeta = null } = {})
 
   const explicitWsHeader = Boolean(req.headers['x-andtec-workspace'] || connectMeta?.explicitWs);
   const allowLoopbackEnrich = String(req.headers['x-andtec-enrich'] || '') === '1';
+  const allowLoopbackWafPause = String(req.headers['x-andtec-waf-test'] || connectMeta?.wafTest || '') === '1';
   const wsSlug = req.headers['x-andtec-workspace'] || connectMeta?.wsSlug || activeWorkspaceSlug;
   const wsRow = getActiveWorkspaceRow(wsSlug);
   const scopeCheck = strictScope ? checkScope(wsRow, targetUrl.toString()) : { allowed: true, host: targetUrl.hostname };
@@ -434,6 +438,7 @@ function forwardProxyHttp(req, res, { isMitm = false, connectMeta = null } = {})
     delete reqHeaders['proxy-connection'];
     delete reqHeaders['x-andtec-workspace'];
     delete reqHeaders['x-andtec-enrich'];
+    delete reqHeaders['x-andtec-waf-test'];
 
     if (!scopeCheck.allowed) {
       const id = nextId();
@@ -459,6 +464,42 @@ function forwardProxyHttp(req, res, { isMitm = false, connectMeta = null } = {})
         duration_ms: Date.now() - start,
         paused_flag: 1,
         in_scope_flag: 0,
+        mitm_flag: isMitm ? 1 : 0,
+        replayed_from: null,
+        created_at: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const lowerTargetHost = String(targetUrl.hostname || '').toLowerCase();
+    if (pausedHosts.has(lowerTargetHost)) {
+      const id = nextId();
+      const errJson = JSON.stringify({
+        error: 'Blocked by ANDTEC WAF Circuit Breaker',
+        host: lowerTargetHost,
+        reason: `Host "${lowerTargetHost}" is paused after a 403/429 WAF burst. Resume via POST /api/proxy/resume or UI after cooldown.`,
+      });
+      res.writeHead(429, { 'Content-Type': 'application/json' });
+      res.end(errJson);
+      insertTrafficRow({
+        id,
+        workspace_slug: wsSlug || null,
+        task_id: null,
+        tool_run_id: null,
+        method: req.method || 'GET',
+        scheme: targetUrl.protocol.replace(':', ''),
+        host: targetUrl.hostname,
+        path: targetUrl.pathname + targetUrl.search,
+        url: targetUrl.toString(),
+        status_code: 429,
+        req_headers_json: JSON.stringify(reqHeaders),
+        req_body: reqBody.text,
+        res_headers_json: JSON.stringify({ 'content-type': 'application/json' }),
+        res_body: errJson,
+        res_bytes: Buffer.byteLength(errJson),
+        duration_ms: Date.now() - start,
+        paused_flag: 1,
+        in_scope_flag: 1,
         mitm_flag: isMitm ? 1 : 0,
         replayed_from: null,
         created_at: new Date().toISOString(),
@@ -532,7 +573,7 @@ function forwardProxyHttp(req, res, { isMitm = false, connectMeta = null } = {})
       upstreamRes.on('end', () => {
         res.end();
         const resBody = captureBody(resChunks, upstreamRes.headers);
-        const pausedFlag = recordWafCheck(targetUrl.hostname, upstreamRes.statusCode) ? 1 : 0;
+        const pausedFlag = recordWafCheck(targetUrl.hostname, upstreamRes.statusCode, allowLoopbackWafPause) ? 1 : 0;
         const cleanResHeaders = sanitizeHeaders(upstreamRes.headers);
         insertTrafficRow({
           id: nextId(),
@@ -650,6 +691,7 @@ function handleConnect(req, clientSocket, head) {
   const host = (rawHost || '').toLowerCase();
   const port = Number(rawPort || 443);
   const explicitWs = req.headers['x-andtec-workspace'] || null;
+  const wafTest = req.headers['x-andtec-waf-test'] || null;
   const wsSlug = explicitWs || activeWorkspaceSlug;
   const wsRow = getActiveWorkspaceRow(wsSlug);
   const inScopeCheck = checkScope(wsRow, `https://${host}:${port}`, null, { isConnect: true });
@@ -685,6 +727,35 @@ function handleConnect(req, clientSocket, head) {
     return;
   }
 
+  if (pausedHosts.has(host)) {
+    clientSocket.write('HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\n\r\nBlocked by ANDTEC WAF Circuit Breaker\n');
+    clientSocket.destroy();
+    insertTrafficRow({
+      id: nextId(),
+      workspace_slug: wsSlug || null,
+      task_id: null,
+      tool_run_id: null,
+      method: 'CONNECT',
+      scheme: 'https',
+      host,
+      path: `:${port}`,
+      url: `https://${host}:${port}`,
+      status_code: 429,
+      req_headers_json: JSON.stringify(sanitizeHeaders(req.headers)),
+      req_body: '',
+      res_headers_json: '{}',
+      res_body: `Host "${host}" is paused by ANDTEC WAF Circuit Breaker.`,
+      res_bytes: 0,
+      duration_ms: Date.now() - start,
+      paused_flag: 1,
+      in_scope_flag: inScopeCheck.allowed ? 1 : 0,
+      mitm_flag: 0,
+      replayed_from: null,
+      created_at: new Date().toISOString(),
+    });
+    return;
+  }
+
   // MITM ONLY in-scope hosts (and loopback). Out-of-scope traffic when strictScope=false stays transparent tunnel.
   const wsMitmAllowed = wsRow ? Number(wsRow.mitm_enabled ?? 1) !== 0 : true;
   const shouldMitm = Boolean(
@@ -699,7 +770,7 @@ function handleConnect(req, clientSocket, head) {
     Promise.all([getHostSecureContext(host), getTlsServerForHost(host)])
       .then(([, targetTlsServer]) => {
         if (clientSocket.destroyed) return;
-        clientSocket._connectMeta = { host, port, wsSlug, explicitWs };
+        clientSocket._connectMeta = { host, port, wsSlug, explicitWs, wafTest };
         clientSocket.write('HTTP/1.1 200 Connection Established\r\nProxy-Agent: ANDTEC-MITM\r\n\r\n', () => {
           if (clientSocket.destroyed) return;
           if (head && head.length > 0) clientSocket.unshift(head);
@@ -783,6 +854,12 @@ export async function replayTraffic(id, overrides = {}) {
   if (!scopeCheck.allowed) {
     const err = new Error(scopeCheck.reason);
     err.statusCode = 403;
+    throw err;
+  }
+  const lowerReplayHost = String(targetUrl.hostname || '').toLowerCase();
+  if (pausedHosts.has(lowerReplayHost)) {
+    const err = new Error(`Host "${lowerReplayHost}" is paused by ANDTEC WAF Circuit Breaker; resume host before replaying.`);
+    err.statusCode = 429;
     throw err;
   }
 

@@ -63,7 +63,7 @@ export const PORT = cli.port || Number(process.env.ANDTEC_PORT || 9787);
 export const PROXY_PORT = cli.proxyPort || Number(process.env.ANDTEC_PROXY_PORT || 9788);
 export const OOB_PORT = cli.oobPort || Number(process.env.ANDTEC_OOB_PORT || 9789);
 export const AUTH_TOKEN = !isLoopback ? process.env.ANDTEC_AUTH_TOKEN : null;
-export const VERSION = '1.1.0-flow';
+export const VERSION = '1.2.0-flow';
 
 export function ensureRuntimeDirs() {
   fs.mkdirSync(DATA_DIR, { recursive: true });

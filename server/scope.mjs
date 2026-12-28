@@ -80,7 +80,7 @@ function extractPatternsFromLine(line) {
   return [...found];
 }
 
-export function parseScopeMarkdown(scopeText = '', projectText = '') {
+export function parseScopeMarkdown(scopeText = '', projectText = '', attackerLedgerText = '') {
   const inScope = new Set();
   const outOfScope = new Set();
   const forbiddenTools = new Set();
@@ -88,7 +88,7 @@ export function parseScopeMarkdown(scopeText = '', projectText = '') {
   let maxRps = 0;
   let noAutomatedScanners = false;
 
-  const combined = `${scopeText}\n${projectText}`;
+  const combined = `${scopeText}\n${projectText}\n${attackerLedgerText}`;
   const explicitNoAutoFalse = /(?:^|\n)\s*(?:[-*]\s*)?\*{0,2}No\s+automated\s+scans\*{0,2}\s*:\s*(?:false|no|0)\b/i.test(combined);
   if (
     !explicitNoAutoFalse &&
@@ -172,7 +172,30 @@ export function parseScopeMarkdown(scopeText = '', projectText = '') {
     }
   }
 
-  // Fallback: inspect `- Target:` in PROJECT.md when scope.md has no explicit entries
+  // Fallback 1: inspect `- Scope IN:` / `- Scope OUT:` in ATTACKER-LEDGER.md or PROJECT.md
+  if (attackerLedgerText || projectText) {
+    const fallbackSrc = `${projectText}\n${attackerLedgerText}`;
+    if (outOfScope.size === 0) {
+      for (const m of fallbackSrc.matchAll(/^-\s*(?:Scope\s+OUT|Out[\s-]*of[\s-]*Scope)\s*:\s*(.+)$/gim)) {
+        if (!/^\s*(?:fill|pending|\(|none|n\/a)/i.test(m[1])) {
+          for (const pat of extractPatternsFromLine(m[1])) {
+            outOfScope.add(pat);
+          }
+        }
+      }
+    }
+    if (inScope.size === 0) {
+      for (const m of fallbackSrc.matchAll(/^-\s*(?:Scope\s+IN|In[\s-]*Scope|Scope)\s*:\s*(.+)$/gim)) {
+        if (!/^\s*(?:fill|pending|\(|none|n\/a|jelas)/i.test(m[1])) {
+          for (const pat of extractPatternsFromLine(m[1])) {
+            if (!outOfScope.has(pat)) inScope.add(pat);
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback 2: inspect `- Target:` in PROJECT.md when scope.md & ATTACKER-LEDGER.md have no explicit hosts
   if (inScope.size === 0 && projectText) {
     const targetMatch = projectText.match(/^-\s*Target\s*:\s*(.+)$/im);
     if (targetMatch && !/^\s*(fill|pending|\()/i.test(targetMatch[1])) {

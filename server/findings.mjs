@@ -9,6 +9,65 @@ import { formatRedactedTrafficReceipt, redactSensitiveText } from './redact.mjs'
 
 const NON_FINDING_PREFIX = /^(SAFE-NEGATIVE-SPACE|VERIFICATION-REPORT|phase\d|tested-safe|candidates-|dashboard-api-surface|trace-|F00-session)/i;
 
+function classifyFindingState(lines, content) {
+  const titleLine = lines.find((l) => /^#\s+/.test(l.trim())) || '';
+  if (/\[(?:DISPROVEN|FALSE[\s_-]*POSITIVE|FP)\]/i.test(titleLine)) return 'false_positive';
+  if (/\[(?:DUPLICATE|DUP)\]/i.test(titleLine)) return 'duplicate';
+
+  // 1. Prefer explicit metadata lines (- State:, - Status:, - Verdict:, - Decision:, - Finding state:)
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (/dedup\s+verdict|duplicate\s+risk|fp[\s-]?check/i.test(line)) continue;
+    const m = line.match(
+      /^(?:[-*#]+\s*)?\*{0,2}(?:Finding\s+state|State|Status|Verdict|Decision|Disposition)\*{0,2}\s*:\*{0,2}\s*(.+)$/i,
+    );
+    if (!m) continue;
+    const val = m[1].trim();
+    const negated = /\b(?:not\s+(?:a\s+)?|bukan\s+|no\s+|0\s+)/i.test(val);
+
+    if (/(?<![A-Z_])(?:REPRODUCED_NOT_REPORTABLE|NOT_REPRODUCED|UNTESTED|INCONCLUSIVE|BLOCKED|ENVIRONMENT_LIMITATION|UNKNOWN|NEED\s+MORE\s+EVIDENCE)(?![A-Z_])/i.test(val)) {
+      return 'candidate';
+    }
+    if (!negated && /(?<![A-Z_])(?:FALSE[\s_-]*POSITIVE|DISPROVEN|FALSIFIED|OUT\s+OF\s+SCOPE|DESIGN\s+DECISION)(?![A-Z_])/i.test(val)) {
+      return 'false_positive';
+    }
+    if (!negated && /(?<![A-Z_])(?:KNOWN\s*\/\s*DUPLICATE|POSSIBLE\s+DUPLICATE|EXACT_DUPLICATE|LIKELY_DUPLICATE|DUPLICATE)(?![A-Z_])/i.test(val)) {
+      return 'duplicate';
+    }
+    if (!negated && /(?<![A-Z_])(?:SUBMISSION_READY|READY\s+TO\s+SUBMIT|VERIFIED|VALID|CONFIRMED|TRUE\s+POSITIVE|SURVIVE_TEMPERED|REPRODUCED)(?![A-Z_])/i.test(val)) {
+      return 'confirmed';
+    }
+  }
+
+  // 2. Fallback body scan after removing negated checklist/boilerplate lines
+  const filteredBody = lines
+    .filter(
+      (ln) =>
+        !/exclusion|always-rejected|not\s+(?:a\s+)?(?:false\s+positive|duplicate)|confirmed\s+(?:this\s+is\s+)?not|bukan\s+|0\s+duplicate|no\s+(?:prior\s+)?duplicate|duplicate\s+risk|dedup\s+check/i.test(
+          ln,
+        ),
+    )
+    .join('\n');
+
+  if (/(?<![A-Z_])(?:REPRODUCED_NOT_REPORTABLE|NOT_REPRODUCED)(?![A-Z_])/i.test(filteredBody)) {
+    return 'candidate';
+  }
+  if (/(?<![A-Z_])(?:FALSE[\s_-]*POSITIVE|DISPROVEN|FALSIFIED)(?![A-Z_])/i.test(filteredBody)) {
+    return 'false_positive';
+  }
+  if (/(?<![A-Z_])(?:KNOWN\s*\/\s*DUPLICATE|EXACT_DUPLICATE|LIKELY_DUPLICATE)(?![A-Z_])/i.test(filteredBody)) {
+    return 'duplicate';
+  }
+  if (
+    /(?<![A-Z_])(?:SUBMISSION_READY|READY\s+TO\s+SUBMIT|VERIFIED|CONFIRMED|TRUE\s+POSITIVE|SURVIVE_TEMPERED|REPRODUCED)(?![A-Z_])/i.test(
+      filteredBody || content,
+    )
+  ) {
+    return 'confirmed';
+  }
+  return 'candidate';
+}
+
 function scoreToSeverity(score) {
   if (score >= 9.0) return 'critical';
   if (score >= 7.0) return 'high';
@@ -52,14 +111,7 @@ function parseFindingMarkdown(filePath, content) {
     }
   }
 
-  let state = 'candidate';
-  if (/FALSE[\s_-]*POSITIVE|DISPROVEN/i.test(content)) {
-    state = 'false_positive';
-  } else if (/DUPLICATE\b/i.test(content)) {
-    state = 'duplicate';
-  } else if (/REPRODUCED|TRUE POSITIVE|CONFIRMED|READY TO SUBMIT|SURVIVE_TEMPERED/i.test(content)) {
-    state = 'confirmed';
-  }
+  const state = classifyFindingState(lines, content);
 
   const summaryLines = lines
     .filter((l) => l.trim() && !l.trim().startsWith('#'))
@@ -467,7 +519,7 @@ export async function runReportGate(workspaceSlug) {
   const output = [res.stdout, res.stderr].filter(Boolean).join('\n');
   const passed = res.exitCode === 0;
   dbRun(
-    'UPDATE findings SET gate_status = ?, updated_at = ? WHERE workspace_slug = ?',
+    "UPDATE findings SET gate_status = ?, updated_at = ? WHERE workspace_slug = ? AND state NOT IN ('false_positive', 'duplicate')",
     passed ? 'READY-GATE: PASS' : 'READY-GATE: FAIL',
     new Date().toISOString(),
     workspaceSlug,

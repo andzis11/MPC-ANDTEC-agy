@@ -9,7 +9,7 @@ import {
   TARGETS_ROOT,
   WORKFLOW_ROOT,
 } from './config.mjs';
-import { dbAll, dbGet, dbRun } from './db.mjs';
+import { dbAll, dbGet, dbRun, withTransaction } from './db.mjs';
 import { broadcast } from './events.mjs';
 import { syncWorkspaceFindings } from './findings.mjs';
 import { parseScopeMarkdown } from './scope.mjs';
@@ -41,6 +41,8 @@ function computeWorkspaceSignature(dir) {
     statMtime(dir),
     statMtime(path.join(dir, 'PROJECT.md')),
     statMtime(path.join(dir, 'scope.md')),
+    statMtime(path.join(dir, 'ATTACKER-LEDGER.md')),
+    statMtime(path.join(dir, 'dupe-ledger.md')),
     statMtime(path.join(dir, 'execution-ledger.md')),
     statMtime(path.join(dir, 'recon')),
     statMtime(path.join(dir, 'poc')),
@@ -73,12 +75,14 @@ function parseProjectMeta(projectText) {
     const m = projectText.match(new RegExp(`^-\\s*${label}\\s*:\\s*(.+)$`, 'im'));
     return m ? m[1].replace(/`/g, '').trim() : fallback;
   };
+  const rawLifecycle = pick('Lifecycle status', 'ACTIVE');
+  const canonicalToken = rawLifecycle.match(/^([A-Z][A-Z0-9_-]{1,31})\b/i);
   return {
     mode: pick('Engagement mode', 'bug-bounty/VDP'),
     authorization: pick('Authorization', 'pending'),
     targetSummary: pick('Target', ''),
     lane: pick('Lane', 'WEB'),
-    lifecycleStatus: pick('Lifecycle status', 'ACTIVE'),
+    lifecycleStatus: canonicalToken ? canonicalToken[1].toUpperCase() : rawLifecycle.slice(0, 32),
   };
 }
 
@@ -123,9 +127,10 @@ export function syncWorkspace(slug) {
   const existingHeaders = safeJson(existing?.custom_headers_json, {});
   const projectText = readIfExists(path.join(dir, 'PROJECT.md'));
   const scopeText = readIfExists(path.join(dir, 'scope.md'));
+  const attackerLedgerText = readIfExists(path.join(dir, 'ATTACKER-LEDGER.md'));
   const ledgerText = readIfExists(path.join(dir, 'execution-ledger.md'));
   const meta = parseProjectMeta(projectText);
-  const scope = parseScopeMarkdown(scopeText, projectText);
+  const scope = parseScopeMarkdown(scopeText, projectText, attackerLedgerText);
   const ledgerRows = countLedgerRows(ledgerText);
   const reconFiles = countDirFiles(path.join(dir, 'recon'));
   const pocFiles = countDirFiles(path.join(dir, 'poc'));
@@ -219,23 +224,40 @@ export function syncWorkspace(slug) {
 export function syncAllWorkspaces({ force = false } = {}) {
   if (!fs.existsSync(TARGETS_ROOT)) return [];
   const entries = fs.readdirSync(TARGETS_ROOT, { withFileTypes: true });
-  const existingSlugs = new Set(dbAll('SELECT slug FROM workspaces').map((r) => r.slug));
-  const synced = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    if (entry.name.startsWith('.') || entry.name.startsWith('_')) continue;
-    const dir = path.join(TARGETS_ROOT, entry.name);
-    const sig = computeWorkspaceSignature(dir);
-    if (!force && existingSlugs.has(entry.name) && lastSyncSignature.get(entry.name) === sig) {
-      const cachedRow = dbGet('SELECT * FROM workspaces WHERE slug = ?', entry.name);
-      if (cachedRow) {
-        synced.push(cachedRow);
-        continue;
+  const diskSlugs = new Set();
+
+  const synced = withTransaction(() => {
+    const existingSlugs = new Set(dbAll('SELECT slug FROM workspaces').map((r) => r.slug));
+    const rows = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith('.') || entry.name.startsWith('-')) continue;
+      if (entry.name.startsWith('_') && !entry.name.startsWith('__andtec_')) continue;
+      diskSlugs.add(entry.name);
+      const dir = path.join(TARGETS_ROOT, entry.name);
+      const sig = computeWorkspaceSignature(dir);
+      if (!force && existingSlugs.has(entry.name) && lastSyncSignature.get(entry.name) === sig) {
+        const cachedRow = dbGet('SELECT * FROM workspaces WHERE slug = ?', entry.name);
+        if (cachedRow) {
+          rows.push(cachedRow);
+          continue;
+        }
+      }
+      const row = syncWorkspace(entry.name);
+      if (row) rows.push(row);
+    }
+
+    // Prune invalid flag-named or deleted empty orphan workspaces from DB
+    for (const oldSlug of existingSlugs) {
+      if (diskSlugs.has(oldSlug) || oldSlug.startsWith('demo-')) continue;
+      const fCount = Number(dbGet('SELECT COUNT(*) AS c FROM findings WHERE workspace_slug = ?', oldSlug)?.c || 0);
+      if (oldSlug.startsWith('-') || fCount === 0) {
+        dbRun('DELETE FROM workspaces WHERE slug = ?', oldSlug);
       }
     }
-    const row = syncWorkspace(entry.name);
-    if (row) synced.push(row);
-  }
+    return rows;
+  });
+
   broadcast('workspaces_synced', { count: synced.length });
   return synced;
 }
@@ -363,6 +385,7 @@ export function getWorkspace(slug) {
     ...formatWorkspaceRow(row),
     project_md: readIfExists(path.join(dir, 'PROJECT.md')),
     scope_md: readIfExists(path.join(dir, 'scope.md')),
+    dupe_ledger_md: readIfExists(path.join(dir, 'dupe-ledger.md')),
     execution_ledger_md: readIfExists(path.join(dir, 'execution-ledger.md')),
   };
 }
@@ -383,21 +406,59 @@ export function readHuntRegistry() {
   return items.reverse();
 }
 
+const NESTED_SKILL_LIBRARIES = new Set(['hunt-packs', 'specialists', 'security', 'trailofbits', 'omop']);
+
+function collectSkillFiles(rootDir) {
+  const results = [];
+  const topEntries = fs.readdirSync(rootDir, { withFileTypes: true });
+
+  const walkNested = (dirPath, depth = 0) => {
+    if (depth > 4) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(dirPath, ent.name);
+      if (ent.isFile() && ent.name === 'SKILL.md') {
+        results.push({ id: path.basename(dirPath), skillMd: full });
+      } else if (ent.isDirectory() || ent.isSymbolicLink()) {
+        walkNested(full, depth + 1);
+      }
+    }
+  };
+
+  for (const d of topEntries) {
+    if (d.name.startsWith('.')) continue;
+    if (!d.isDirectory() && !d.isSymbolicLink()) continue;
+    if (NESTED_SKILL_LIBRARIES.has(d.name)) {
+      walkNested(path.join(rootDir, d.name), 1);
+      continue;
+    }
+    const skillMd = path.join(rootDir, d.name, 'SKILL.md');
+    if (fs.existsSync(skillMd)) {
+      results.push({ id: d.name, skillMd });
+    }
+  }
+  return results;
+}
+
 export function listSkills(forceRefresh = false) {
   if (cachedSkills && !forceRefresh) return cachedSkills;
   if (!fs.existsSync(SKILLS_ROOT)) {
     cachedSkills = [];
     return cachedSkills;
   }
-  const dirs = fs.readdirSync(SKILLS_ROOT, { withFileTypes: true });
+  const found = collectSkillFiles(SKILLS_ROOT);
   const skills = [];
-  for (const d of dirs) {
-    if (!d.isDirectory() && !d.isSymbolicLink()) continue;
-    const skillMd = path.join(SKILLS_ROOT, d.name, 'SKILL.md');
-    if (!fs.existsSync(skillMd)) continue;
+  const seenIds = new Set();
+  for (const { id, skillMd } of found) {
     const text = readIfExists(skillMd);
     const fm = text.match(/^---\s*\n([\s\S]*?)\n---/);
-    let name = d.name;
+    let name = id;
     let description = '';
     if (fm) {
       const n = fm[1].match(/^name\s*:\s*(.+)$/m);
@@ -405,8 +466,10 @@ export function listSkills(forceRefresh = false) {
       if (n) name = n[1].replace(/^["']|["']$/g, '').trim();
       if (desc) description = desc[1].replace(/^["']|["']$/g, '').trim();
     }
+    const uniqueId = seenIds.has(id) ? path.relative(SKILLS_ROOT, path.dirname(skillMd)) : id;
+    seenIds.add(uniqueId);
     skills.push({
-      id: d.name,
+      id: uniqueId,
       name,
       description,
       path: path.relative(WORKFLOW_ROOT, skillMd),

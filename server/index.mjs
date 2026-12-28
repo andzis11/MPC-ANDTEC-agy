@@ -109,6 +109,88 @@ function sendJson(res, statusCode, data) {
   res.end(payload);
 }
 
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const SIMPLE_FORM_CONTENT_TYPES = /^(?:text\/plain|application\/x-www-form-urlencoded|multipart\/form-data)\b/i;
+
+function validateRequestSecurityBoundary(req) {
+  // 1. DNS Rebinding protection when running unauthenticated on loopback
+  if (!AUTH_TOKEN) {
+    const rawHost = String(req.headers.host || '').trim().toLowerCase();
+    if (rawHost) {
+      let parsedHostname = rawHost;
+      if (rawHost.startsWith('[')) {
+        const closeIdx = rawHost.indexOf(']');
+        parsedHostname = closeIdx !== -1 ? rawHost.slice(0, closeIdx + 1) : rawHost;
+      } else {
+        parsedHostname = rawHost.split(':')[0];
+      }
+      if (!LOOPBACK_HOSTS.has(parsedHostname)) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          reason: `Blocked non-loopback Host header "${rawHost}" (DNS rebinding guard).`,
+        };
+      }
+    }
+  }
+
+  // 2. Cross-Site Fetch Metadata & Origin check (blocks drive-by browser CSRF/RCE to 127.0.0.1)
+  const secFetchSite = String(req.headers['sec-fetch-site'] || '').trim().toLowerCase();
+  if (secFetchSite === 'cross-site') {
+    return {
+      allowed: false,
+      statusCode: 403,
+      reason: 'Blocked cross-site browser request (Sec-Fetch-Site: cross-site).',
+    };
+  }
+
+  const origin = req.headers.origin ? String(req.headers.origin).trim() : '';
+  if (origin && !AUTH_TOKEN) {
+    if (origin.toLowerCase() === 'null') {
+      return {
+        allowed: false,
+        statusCode: 403,
+        reason: 'Blocked opaque/sandboxed Origin: null request.',
+      };
+    }
+    try {
+      const u = new URL(origin);
+      const hostOk = LOOPBACK_HOSTS.has(u.hostname.toLowerCase());
+      const effectivePort = u.port || (u.protocol === 'https:' ? '443' : '80');
+      const allowViteDev = process.env.NODE_ENV !== 'production' && effectivePort === '5173';
+      const portOk = effectivePort === String(PORT) || allowViteDev;
+      if (!hostOk || !portOk) {
+        return {
+          allowed: false,
+          statusCode: 403,
+          reason: `Blocked cross-origin request from "${origin}".`,
+        };
+      }
+    } catch {
+      return {
+        allowed: false,
+        statusCode: 403,
+        reason: 'Blocked malformed Origin header.',
+      };
+    }
+  }
+
+  // 3. Reject CORS-preflightless browser form Content-Types on state-changing methods
+  const method = String(req.method || 'GET').toUpperCase();
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+    const ct = String(req.headers['content-type'] || '').trim();
+    if (ct && SIMPLE_FORM_CONTENT_TYPES.test(ct)) {
+      return {
+        allowed: false,
+        statusCode: 415,
+        reason: `Unsupported Content-Type "${ct}"; JSON mutations require application/json.`,
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
 function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -124,6 +206,11 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
     });
     req.on('end', () => {
       if (chunks.length === 0) return resolve({});
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        reject(Object.assign(new Error('Content-Type must be application/json'), { statusCode: 415 }));
+        return;
+      }
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
       } catch {
@@ -1091,6 +1178,12 @@ export async function startAll() {
   await startOobServer();
 
   mainServer = http.createServer(async (req, res) => {
+    const boundary = validateRequestSecurityBoundary(req);
+    if (!boundary.allowed) {
+      sendJson(res, boundary.statusCode || 403, { error: boundary.reason });
+      return;
+    }
+
     const urlObj = new URL(req.url || '/', `http://${HOST}:${PORT}`);
 
     if (urlObj.pathname === '/mcp') {

@@ -349,6 +349,7 @@ CREATE TABLE IF NOT EXISTS autopilot_runs (
 
 CREATE INDEX IF NOT EXISTS idx_traffic_created ON traffic_logs(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traffic_workspace ON traffic_logs(workspace_slug);
+CREATE INDEX IF NOT EXISTS idx_traffic_ws_created ON traffic_logs(workspace_slug, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traffic_host ON traffic_logs(host);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_created ON oob_hits(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_oob_hits_token ON oob_hits(token);
@@ -424,7 +425,7 @@ export function initDb(dbPath = process.env.ANDTEC_DB_PATH || path.join(DATA_DIR
   ensureRuntimeDirs();
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
-  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec('PRAGMA busy_timeout = 15000;');
   db.exec('PRAGMA foreign_keys = ON;');
 
   try {
@@ -487,7 +488,33 @@ export function dbRun(sql, ...params) {
   return getDb().prepare(sql).run(...params);
 }
 
+let txDepth = 0;
+
+export function withTransaction(fn) {
+  const db = getDb();
+  if (txDepth > 0) {
+    return fn();
+  }
+  txDepth += 1;
+  db.exec('BEGIN IMMEDIATE;');
+  try {
+    const result = fn();
+    db.exec('COMMIT;');
+    return result;
+  } catch (err) {
+    try {
+      db.exec('ROLLBACK;');
+    } catch {
+      // ignore rollback error if SQLite already rolled back
+    }
+    throw err;
+  } finally {
+    txDepth -= 1;
+  }
+}
+
 export function closeDb() {
+  txDepth = 0;
   if (dbInstance) {
     dbInstance.close();
     dbInstance = null;

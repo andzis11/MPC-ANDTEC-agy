@@ -129,7 +129,7 @@ export const AGENT_TOOL_DEFINITIONS = [
     type: 'function',
     function: {
       name: 'run_tool',
-      description: 'Execute an allowlisted security CLI tool (subfinder, httpx, curl, project_check, dupe_check, etc.) safely through Scope Guard.',
+      description: 'Execute an allowlisted security CLI tool (subfinder, httpx, curl, intake_gate, project_check, dupe_check, check_dupes, etc.) safely through Scope Guard.',
       parameters: {
         type: 'object',
         properties: {
@@ -350,22 +350,41 @@ export async function executeAgentTool(name, args = {}, ctx = {}) {
         };
       }
       const limit = Math.min(Number(args.limit || 25), 100);
-      const clauses = [];
-      const params = [];
-      if (wsSlug) { clauses.push('workspace_slug = ?'); params.push(wsSlug); }
-      if (args.host) { clauses.push('LOWER(host) LIKE ?'); params.push(`%${String(args.host).toLowerCase()}%`); }
+      const preClauses = [];
+      const preParams = [];
+      if (wsSlug) { preClauses.push('workspace_slug = ?'); preParams.push(wsSlug); }
+      if (args.host) { preClauses.push('LOWER(host) LIKE ?'); preParams.push(`%${String(args.host).toLowerCase()}%`); }
+      const preWhere = preClauses.length ? `WHERE ${preClauses.join(' AND ')}` : '';
+
+      let rows;
       if (args.q) {
+        // Bound res_body scan to recent indexed window (15k rows) to avoid full-table 155MB NTFS scans
         const pat = `%${String(args.q).toLowerCase()}%`;
-        clauses.push('(LOWER(url) LIKE ? OR LOWER(path) LIKE ? OR LOWER(res_body) LIKE ?)');
-        params.push(pat, pat, pat);
+        rows = dbAll(
+          `SELECT id, method, url, status_code, res_bytes, duration_ms, paused_flag, in_scope_flag, created_at
+           FROM (
+             SELECT id, method, url, path, res_body, status_code, res_bytes, duration_ms, paused_flag, in_scope_flag, created_at
+             FROM traffic_logs ${preWhere}
+             ORDER BY created_at DESC
+             LIMIT 15000
+           )
+           WHERE LOWER(url) LIKE ? OR LOWER(path) LIKE ? OR LOWER(res_body) LIKE ?
+           ORDER BY created_at DESC
+           LIMIT ?`,
+          ...preParams,
+          pat,
+          pat,
+          pat,
+          limit,
+        );
+      } else {
+        rows = dbAll(
+          `SELECT id, method, url, status_code, res_bytes, duration_ms, paused_flag, in_scope_flag, created_at
+           FROM traffic_logs ${preWhere} ORDER BY created_at DESC LIMIT ?`,
+          ...preParams,
+          limit,
+        );
       }
-      const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-      const rows = dbAll(
-        `SELECT id, method, url, status_code, res_bytes, duration_ms, paused_flag, in_scope_flag, created_at
-         FROM traffic_logs ${where} ORDER BY created_at DESC LIMIT ?`,
-        ...params,
-        limit,
-      );
       return { count: rows.length, traffic: rows };
     }
 
